@@ -1,0 +1,263 @@
+import mongoose, { Schema, Document } from "mongoose";
+import { Counter } from "./counter.model";
+import { unallocatedFreight } from "../services/invoiceShipping.service";
+
+export const SUPPLIER_INVOICE_STATUS = [
+  "draft",
+  "submitted",
+  "approved",
+  "canceled",
+] as const;
+export const SUPPLIER_PAYMENT_STATUS_VALUES = [
+  "paid",
+  "partially_paid",
+  "unpaid",
+  "refunded",
+  "partially_refunded",
+  "overpaid",
+] as const;
+
+export const FULLFILLMENT_STATUS_VALUES = [
+  "pending",
+  "partially-received",
+  "received",
+  "returned",
+  "canceled",
+] as const;
+
+export type SupplierInvoiceStatus = (typeof SUPPLIER_INVOICE_STATUS)[number];
+export type FulfillmentStatus = (typeof FULLFILLMENT_STATUS_VALUES)[number];
+export type SupplierPaymentStatus =
+  (typeof SUPPLIER_PAYMENT_STATUS_VALUES)[number];
+
+export interface IInvoiceItem {
+  _id: mongoose.Types.ObjectId;
+  product: mongoose.Types.ObjectId;
+  orderedQuantity: number;
+  receivedQuantity: number;
+  costPriceBeforeTax: number;
+  discountPercentage: number;
+  taxRatePercentage: number;
+  netLineTotal: number;
+  /**
+   * FROZEN FREIGHT. Total shipping money this line's RECEIVED units have
+   * absorbed, stamped at the moment they were received.
+   *
+   * Stored as a total rather than a per-unit rate because a line can be
+   * received in several batches at different rates; per-unit is derived as
+   * `shippingAbsorbed / receivedQuantity`.
+   *
+   * Once absorbed, freight is never re-allocated: changing another line's
+   * quantity, or deleting a line, must not move cost onto (or off) units that
+   * already arrived. Only UNABSORBED freight is spread, and only over units
+   * that have not arrived yet. See src/services/invoiceShipping.service.ts.
+   */
+  shippingAbsorbed: number;
+  originalRetailPriceBaseline?: number;
+  newRetailPrice?: number;
+  newSalePrice?: number;
+  isReturned: boolean;
+  expiresAt?: Date; // Made optional since not all parts have expiry
+  createdAt: Date;
+  updatedAt: Date;
+  note?: string;
+}
+
+export type CreateSupplierInvoiceInput = Omit<IInvoiceItem, "_id">;
+
+export interface ISupplierInvoice extends Document {
+  createdBy: mongoose.Types.ObjectId;
+  invoiceNumber: string; // Supplier's official bill number
+  supplierId: mongoose.Types.ObjectId; // Reference to the supplier
+  items: IInvoiceItem[];
+  subTotal: number; // Sum of all items before invoice-wide adjustments
+  shippingAndFees: number;
+  /**
+   * VIRTUAL. Freight that currently has nowhere to be capitalized, because no
+   * unreceived units are left to absorb it (e.g. the last open line was
+   * deleted after everything else had arrived).
+   *
+   * It is still owed to the supplier — `grandTotal` always includes the full
+   * `shippingAndFees` — so this is purely a record of cost sitting in expense
+   * rather than in stock. It is deliberately NOT a debit/credit note (those
+   * change what you owe) and NOT a ledger row (the invoice's cost already
+   * reaches the ledger when it is paid).
+   *
+   * Derived rather than stored on purpose: committing it would strand the
+   * money. If the invoice is reopened (a line added, or an ordered quantity
+   * raised), that freight has somewhere to go again and this returns to 0.
+   */
+  readonly unallocatedShipping: number;
+  totalTax: number; // Total accumulated tax value
+  totalDiscount: number; // Total accumulated discount value
+  grandTotal: number; // Final amount paid out of the garage wallet
+  amountPaid: number;
+  status: SupplierInvoiceStatus;
+  fulfillmentStatus: FulfillmentStatus;
+  paymentStatus: SupplierPaymentStatus;
+  note?: string;
+  createdAt: Date;
+  updatedAt: Date;
+  fulfilledAt?: Date;
+}
+
+const invoiceItemSchema = new Schema(
+  {
+    product: { type: Schema.Types.ObjectId, ref: "products", required: true },
+    orderedQuantity: {
+      type: Number,
+      required: true,
+      min: 1,
+    },
+    receivedQuantity: { type: Number, required: true, min: 0, default: 0 },
+    costPriceBeforeTax: { type: Number, required: true },
+    discountPercentage: { type: Number, default: 0 }, // Individual line discount
+    taxRatePercentage: { type: Number, default: 14 }, // Standard local tax rate (e.g., 14% VAT)
+    originalRetailPriceBaseline: { type: Number },
+    newRetailPrice: { type: Number },
+    newSalePrice: { type: Number },
+    netLineTotal: { type: Number, required: true },
+    // Frozen freight — see IInvoiceItem.shippingAbsorbed. Server-managed only.
+    shippingAbsorbed: { type: Number, default: 0, min: 0 },
+    isReturned: { type: Boolean, default: false },
+    expiresAt: { type: Date },
+    note: String,
+  },
+  { _id: true, timestamps: true },
+);
+
+const supplierInvoiceSchema = new Schema<ISupplierInvoice>(
+  {
+    createdBy: { type: mongoose.Types.ObjectId, ref: "users", required: true },
+
+    fulfilledAt: {
+      type: Date,
+    },
+    invoiceNumber: { type: String, required: true, unique: true, trim: true },
+    supplierId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Supplier",
+      required: true,
+    },
+    items: [invoiceItemSchema],
+    subTotal: { type: Number, required: true },
+    totalTax: { type: Number, required: true },
+    totalDiscount: { type: Number, required: true },
+    grandTotal: { type: Number, required: true },
+    shippingAndFees: {
+      type: Number,
+      default: 0,
+    },
+    // NOTE: `unallocatedShipping` is a VIRTUAL, defined below the schema — see
+    // ISupplierInvoice.unallocatedShipping for why it is derived, not stored.
+    amountPaid: { type: Number, default: 0 },
+    // --- 1. DOCUMENT STATUS (The Paperwork) ---
+    // Tracks the lifecycle of the digital record itself.
+    // 'draft': Admin is still typing. Items/prices can be edited. Not visible to accounting.
+    // 'open': Order is locked and finalized. Items cannot be edited anymore.
+    // 'canceled': Order was voided before any money or parts moved.
+    status: {
+      type: String,
+      enum: SUPPLIER_INVOICE_STATUS,
+      default: "draft",
+    },
+    // --- 2. PHYSICAL STATUS (The Boxes) ---
+    // Tracks the actual physical goods arriving at the garage on a truck.
+    // 'pending': Waiting for delivery.
+    // 'partially-received': Some boxes arrived, others are on backorder.
+    // 'received': All items are physically on the garage shelves.
+    // 'returned': Goods were sent back to the supplier.
+    fulfillmentStatus: {
+      type: String,
+      enum: FULLFILLMENT_STATUS_VALUES,
+      default: "pending",
+    },
+    // --- 3. FINANCIAL STATUS (The Money) ---
+    // Tracks the cash leaving the garage's bank account.
+    // Automated strictly by the FinancialTransaction controllers.
+    paymentStatus: {
+      type: String,
+      enum: SUPPLIER_PAYMENT_STATUS_VALUES,
+      default: "unpaid",
+    },
+    note: String,
+  },
+  {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true },
+  },
+);
+
+// Freight with nothing left to absorb it. Derived so it can never be stranded;
+// see ISupplierInvoice.unallocatedShipping and invoiceShipping.service.ts.
+supplierInvoiceSchema.virtual("unallocatedShipping").get(function (
+  this: ISupplierInvoice,
+) {
+  return unallocatedFreight({
+    shippingAndFees: this.shippingAndFees,
+    items: this.items,
+  });
+});
+
+supplierInvoiceSchema.pre("validate", async function () {
+  // We removed 'next' entirely. Because this is an async function,
+  // Mongoose automatically handles the promise resolution and error catching.
+  if (this.isNew && !this.invoiceNumber) {
+    const currentYear = new Date().getFullYear();
+    const counterName = `invoiceNumber_${currentYear}`;
+    const session = this.$session();
+
+    const counter = await Counter.findByIdAndUpdate(
+      counterName,
+      { $inc: { seq: 1 } },
+      { new: true, upsert: true, session },
+    );
+
+    if (counter) {
+      const formattedSeq = counter.seq.toString().padStart(4, "0");
+      this.invoiceNumber = `INV-${currentYear}-${formattedSeq}`;
+    }
+  }
+});
+// Serves supplierBalance.service: sum what is still owed to one supplier.
+// Ordered so the $match prefix (supplierId + status + paymentStatus) is an
+// index scan, and grandTotal/amountPaid are in the index too, so the
+// aggregation never has to fetch the invoice documents themselves.
+supplierInvoiceSchema.index({
+  supplierId: 1,
+  status: 1,
+  paymentStatus: 1,
+  grandTotal: 1,
+  amountPaid: 1,
+});
+
+export const SupplierInvoice = mongoose.model<ISupplierInvoice>(
+  "supplierInvoices",
+  supplierInvoiceSchema,
+);
+// export type FulfillmentStatus =
+//   | "pending"
+//   | "partially-received"
+//   | "received"
+//   | "returned"
+//   | "canceled";
+// export type SupplierPaymentStatus =
+//   | "paid"
+//   | "partially-paid"
+//   | "unpaid"
+//   | "refunded"
+//   |"overpaid"
+// export const FULLFILLMENT_STATUS_VALUES: FulfillmentStatus[] = [
+//   "pending",
+//   "partially-received",
+//   "received",
+//   "returned",
+//   "canceled",
+// ];
+// export const SUPPLIER_PAYMENT_STATUS_VALUES: SupplierPaymentStatus[] = [
+//   "paid",
+//   "partially-paid",
+//   "unpaid",
+//   "refunded",
+// ];

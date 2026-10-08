@@ -1,7 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import { catchAsync } from "../utils/catchAsync";
 import { getAll, getOne, updateOne } from "../utils/controllerFactory";
-import { User } from "../models/userModel";
+import { User } from "../models/user.model";
 import multer from "multer";
 import path from "path";
 import { AppError } from "../utils/appError";

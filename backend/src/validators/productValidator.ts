@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { objectIdSchema, paramIdSchema } from "./commen";
-import { UNITS_OF_MEASUREMENTS } from "../models/productModel";
+import { UNITS_OF_MEASUREMENTS } from "../models/product.model";
 
 // 1. Define the sub-schema for the "Table" inside MoreDetails
 const detailTableSchema = z.object({

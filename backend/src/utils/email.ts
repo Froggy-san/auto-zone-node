@@ -1,4 +1,4 @@
-import { IUser } from "../models/userModel";
+import { IUser } from "../models/user.model";
 import nodemailer from "nodemailer";
 export class Email {
   public to;

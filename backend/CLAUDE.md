@@ -1,0 +1,100 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Scope
+
+This directory is the **backend** of the `auto-zone-node` repo (the git root is one level up and also contains `frontend/`). It is an Express 5 + TypeScript + Mongoose REST API for an auto-parts store / garage ERP: products and stock, cars, workshop services, supplier purchase invoices, supplier returns, and financial transactions.
+
+## Commands
+
+```bash
+npm run dev      # ts-node-dev --respawn --transpile-only src/server.ts (no type-checking)
+npm run build    # tsc -> dist/
+npx tsc --noEmit # type-check only
+```
+
+There is no test setup (`npm test` is a placeholder) and no linter/formatter config; the code is Prettier-formatted by convention (double quotes, trailing commas).
+
+### Current build state
+
+`npm run build` **fails today** — don't assume you broke it. Two categories:
+
+- ~110 `TS6133`/`TS6196` "declared but never read" errors, because `tsconfig.json` sets `noUnusedLocals` and `noUnusedParameters` and the code is full of unused `req`/`res`/`next` params and parked imports. When type-checking your own change, filter: `npx tsc --noEmit 2>&1 | grep -v "TS6133\|TS6196"`.
+- Real breakage in [src/app.ts](src/app.ts): it imports `./routes/fin` (does not exist), and `supplierReturn.routes.ts` / `stockAdjustment.routes.ts` have no `export default` (`financialTransaction.routes.ts` is empty). Those three feature areas have finished controllers and models but unwired routes — supplier, supplierReturn, stockAdjustment and financialTransaction routers are imported in `app.ts` but never `app.use`d.
+
+Because dev runs with `--transpile-only`, `npm run dev` also crashes on the missing `./routes/fin` import until that is fixed or removed.
+
+### Environment
+
+`.env` at the backend root (loaded in [src/server.ts](src/server.ts) before `app` is imported). Keys: `NODE_ENV`, `PORT`, `FRONTEND_URL`, `DATABASE` (connection string containing the literal `<PASSWORD>` placeholder), `DATABASE_PASSWORD`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `JWT_COOKIE_EXPIRES_IN`, `MAIL_TRAP_*`, `EMAIL_FROM`. Optional: `SUPPLIER_BALANCE_STRATEGY` = `accumulate` | `derive` | `shadow` (default `shadow`; see the money model below).
+
+MongoDB must be a **replica set** — most write paths use multi-document transactions.
+
+## Architecture
+
+### Request pipeline
+
+`route → protect/restrictTo → multer upload → ensureArray → validate(zodSchema) → controller (catchAsync) → globalErrorHandler`
+
+- **Routes** ([src/routes/](src/routes/)) mount under `/api/v1/<resource>` in [src/app.ts](src/app.ts). Protected routers call `router.use(protect, restrictTo("admin"))` once at the top rather than per-route.
+- **`validate(schema)`** ([src/middleware/validateMiddleware.ts](src/middleware/validateMiddleware.ts)) parses `{ body, query, params }` with a Zod schema and **writes the transformed result back onto `req.body`/`req.params`** — so schemas with `.transform()`/coercion are the intended way to normalize input. `req.query` is deliberately *not* overwritten (Express 5 makes it read-only). On failure it also deletes any files multer already wrote to disk.
+- Zod schemas live in [src/validators/](src/validators/); shared pieces (`objectIdSchema`, `paramIdSchema`, `deleteMultipleIdsSchema`, `carray`) are in [src/validators/commen.ts](src/validators/commen.ts) (note the spelling).
+- **`catchAsync`** wraps every async handler; throw/`next()` an `AppError(message, statusCode)` ([src/utils/appError.ts](src/utils/appError.ts)) and [src/controllers/error.controller.ts](src/controllers/error.controller.ts) converts Zod / Mongoose validation / duplicate-key (11000) errors into the `{ status, message }` envelope.
+- Responses are Jsend-ish: `{ status: "success", data: { data, pagination? } }`.
+
+### Generic CRUD + querying
+
+[src/utils/controllerFactory.ts](src/utils/controllerFactory.ts) exports `getAll`, `getOne`, `createOne`, `updateOne`, `deleteOne`. `getAll(Model, populateOptions?, options?)` composes [src/utils/apiFeatures.ts](src/utils/apiFeatures.ts) (`filter → limitFields → sort → paginate`) and returns pagination metadata; `getOne(Model, populate?, shouldFetchNextPrev?)` can additionally return neighbour `nextId`/`prevId` for detail-page navigation.
+
+`APIFeatures` rewrites bare query operators into Mongo ones via regex on the JSON string (`gte|gt|lte|lt|or|in|regex|options` → `$gte`, …), so the frontend sends `?price[gte]=100&name[regex]=bosch`. `app.set("query parser", "extended")` (qs) is what makes nested/array query params parse. Defaults: sort `-createdAt`, limit 100, `select("-__v")`.
+
+Simple resources (suppliers, categories, brands, types, statuses) are pure factory wiring. The domain-heavy ones (`supplierInvoice`, `service`, `supplierReturn`, `productSold`, `stockAdjustment`, `financialTransaction`) are hand-written.
+
+### Stock, WAC and audit trail — the core invariant
+
+Any code path that changes `Product.stock` must go through the shared helpers in [src/controllers/product.controller.ts](src/controllers/product.controller.ts) and run inside a transaction:
+
+- `updateProductsStock(newStocks, session)` / `updateAndLogProductStocks(logs, session)` — a `bulkWrite` of `$inc: { stock }` with a guard filter (`stock: { $gte: |change| }` on decrements), `ordered: true`, and a `matchedCount !== logs.length` check that throws to abort the transaction. This is the oversell protection; don't bypass it with a direct `Product.updateOne`.
+- Every movement writes a **`StockLog`** ([src/models/stockLogsModel.ts](src/models/stockLogsModel.ts)) carrying `change`, `previousStock`/`currentStock`, `previousWac`/`currentWac`, `unitCost`, `totalValueChange`, a `reason` from `STOCK_CHANGE_REASON`, and a polymorphic `referenceId` + `referenceType` (`refPath`). Adding a new stock-mutating flow means adding a reason to that enum.
+- Inventory is valued by **weighted average cost** (`Product.weightedAverageCost`, 4 decimals via `formatNumberToFixed`): `newWac = (oldWac * oldStock + incomingValue) / newStock`, recomputed on receive, cost adjustment, invoice/item edit and delete. The supplier-invoice controller is almost entirely this arithmetic.
+- `isStockTouched()` ([src/controllers/stockLogs.controller.ts](src/controllers/stockLogs.controller.ts)) checks whether a consuming movement happened after a given date before allowing a retroactive edit/delete of a receipt — use it rather than reversing stock blindly.
+- `Product.isAvailable` is derived from `stock > 0` (both in the bulk helpers and a `pre("save")` hook).
+
+### Transactions
+
+Wrap multi-document writes in `runTransactionWithRetry(async (session) => {...})` ([src/utils/transactionRetry.ts](src/utils/transactionRetry.ts)) — it retries `TransientTransactionError` up to 5 times with backoff and always ends the session. Pass `session` down into *every* query inside, including `Counter.findByIdAndUpdate` in pre-hooks (`this.$session()`).
+
+### Document numbering
+
+`INV-<year>-0001`, `RET-…`, service numbers, etc. are generated in Mongoose `pre("validate")` hooks that `$inc` an upserted [src/models/counter.model.ts](src/models/counter.model.ts) document keyed `<name>_<year>`, session-aware.
+
+### Supplier invoice / return / money model
+
+- [src/models/supplierInvoice.model.ts](src/models/supplierInvoice.model.ts) deliberately tracks **three independent statuses**: `status` (paperwork: draft/submitted/approved/canceled), `fulfillmentStatus` (physical goods: pending/partially-received/received/returned/canceled), and `paymentStatus` (money: unpaid/partially_paid/paid/refunded/partially_refunded/overpaid). Received quantities are rejected while the document status is draft/submitted/canceled. `determinePaymentStatus` / `determineSupplierInvoiceFulfillmentStatus` in the controller derive the latter two — recompute via them instead of setting the fields ad hoc.
+- **An approved invoice's `grandTotal` never changes.** Post-approval cost corrections become a `DebitCreditNote` (`adjustSupplierItemCost`); returned goods become a `SupplierReturn`. A paid invoice is never re-opened by either.
+- **Freight is frozen at receipt** ([src/services/invoiceShipping.service.ts](src/services/invoiceShipping.service.ts)). `shippingAndFees` is not re-spread on every edit: units absorb their share when they are received, stored on the line as `shippingAbsorbed`, and that number is never re-allocated. Only unabsorbed freight is spread, over units not yet received (`currentFreightRate`); when nothing is left to receive, the remainder shows up as `invoice.unallocatedShipping` instead of inflating remaining stock. **That field is a virtual, derived by `unallocatedFreight()` — never store it.** Committing it would strand the money: delete the last open line (remainder written off), add a line later, and the new units would absorb nothing. Deriving it means a reopened invoice can use that freight again. Reverse stock value with `receivedLineValue()`/`shippingAbsorbed`, never with a freshly computed rate. Editing `shippingAndFees` itself is a *bill correction*: received lines are re-stamped at `uniformFreightRate()` and their WAC adjusted, but only where `isStockTouched` is false. `grandTotal` always comes from `computeInvoiceTotals()` (`subTotal − discount + tax + shippingAndFees`), never from summing line nets, because unallocated freight is still owed. Existing data is migrated by `npx ts-node --transpile-only src/scripts/backfillShippingAbsorbed.ts`.
+- Money is recorded as **`FinancialTransaction`** rows ([src/models/financialTransaction.model.ts](src/models/financialTransaction.model.ts)). One row = one *settlement* of a document (`referenceType`/`referenceId`). Rules: supplier refunds are `refund_in` (never `income`); customer refunds are `refund_out`; creating store credit writes **no** row (the return/note is the record); spending store credit is an `expense` row with `paymentMethod: "supplier_credit"` and `appliedCreditDocumentType`/`Id` naming the one document drawn from. `supplier_credit` and `write_off` rows move no cash, so cash reports must filter on `CASH_PAYMENT_METHODS`.
+- A `SupplierReturn` uses exactly one tracker: `supplier_credit` returns use `creditApplied`/`creditStatus` (credit granted on `completed`, spent via `paySupplierInvoice`); cash-like returns use `refundAmountReceived`/`refundStatus` (via `receiveSupplierRefund`). The other status is `not_applicable`. Both statuses, and `DebitCreditNote.status` (from `amountSettled`), are derived in `pre("validate")` hooks; don't set them by hand.
+- **`Supplier.totalUnpaidInvoices` / `availableStoreCredit` are a cache, written only by [src/services/supplierBalance.service.ts](src/services/supplierBalance.service.ts)**; its header defines both formulas. Controllers snapshot `invoiceUnpaidContribution()` / `returnStoreCreditContribution()` before mutating, then call `syncSupplierBalances(supplierId, delta, session)` after saving. Spending credit goes through `allocateSupplierStoreCredit()` (FIFO over the documents). `SUPPLIER_BALANCE_STRATEGY` picks `$inc` deltas, full recompute, or `shadow` (deltas + a logged `[supplier-balance drift]` comparison). `POST /suppliers/reconcile` and `/suppliers/:id/reconcile` recompute from source.
+- Services ([src/models/service.model.ts](src/models/service.model.ts)) are workshop jobs: labour fees (`serviceFees`) + parts (`productsSold`), with totals recomputed by `updateServiceTotals()`. Service status ObjectIds are hardcoded seeds in [src/constants.ts](src/constants.ts) (`SERVICE_STATUS_DONE_ID`, …) — the code branches on them, so those documents must exist in the DB.
+
+### Auth
+
+JWT in an `autoZoneToken` httpOnly cookie (also accepted as `Bearer`). [src/controllers/auth.controller.ts](src/controllers/auth.controller.ts) provides `protect`, `isLoggedIn`, `restrictTo(...roles)`, password reset via Mailtrap ([src/utils/email.ts](src/utils/email.ts)). `req.user` is typed by a `declare global { namespace Express { interface Request { user?: IUser } } }` block inside [src/models/userModel.ts](src/models/userModel.ts). Roles are `admin | user`.
+
+### File uploads
+
+multer memory storage → `sharp` resize/convert → written under `public/uploads/{products,cars,avatars}`, served at `/uploads`. Controllers export a `uploadX` (multer) + `convertX` (sharp) middleware pair that routes chain before `validate`. `ensureArray([...fields])` ([src/middleware/ensureArrayMiddleware.ts](src/middleware/ensureArrayMiddleware.ts)) normalizes multipart fields that arrive as a single value instead of an array. Orphaned files are cleaned up with `deleteFiles()` from [src/utils/helper.ts](src/utils/helper.ts).
+
+## Conventions and traps
+
+- File naming is mid-migration: new files are `name.controller.ts` / `name.model.ts` / `name.validator.ts`, older ones are still `userController.ts`, `userModel.ts`, `stockLogsModel.ts`, `productValidator.ts`. Follow the dotted form for new files; the working tree currently shows the old copies as deleted and the new ones untracked.
+- Mongoose model names are lowercase plurals registered explicitly (`"products"`, `"carMakers"`, `"supplierInvoices"`, …) and centralized in [src/@types/modelNames.ts](src/@types/modelNames.ts) as `MODEL_NAMES`, which is the source of truth for the `refPath` enums. **Some `ref:` strings don't match the registered name** — `Product.productType` refs `"productType"` (registered `"productTypes"`) and `SupplierInvoice.supplierId` refs `"Supplier"` (registered `"supplier"`) — so populate on those paths needs an explicit `model` option or a fix to the ref.
+- Enums are declared as `const X = [...] as const` next to the schema with a derived `type X = (typeof X)[number]`; import those instead of retyping string unions.
+- Large controllers keep long blocks of commented-out previous implementations (supplierInvoice.controller.ts is ~6k lines, over half commented). When editing, check whether the code you're reading is live or parked.
+- Express 5: a thrown error in an async handler still needs `catchAsync`; `req.query` is a getter — build a new object rather than assigning to it.
+- `express-mongo-sanitize` and the rate limiter are imported in `app.ts` but commented out.
+- Money/cost values are rounded with `formatNumberToFixed(value, 4)` before persisting; keep that consistent so WAC comparisons (`!==`) behave. Currency amounts (totals, payments, balances) use 2 decimals.
+- In Zod 4, `.partial()` keeps inner `.default()`s, so a PATCH schema built from a create schema with defaults will silently overwrite fields the client didn't send. Build update schemas from a default-free base (see [src/validators/supplier.validation.ts](src/validators/supplier.validation.ts)).
+- Send the response **after** `runTransactionWithRetry` resolves (return data from the callback). Responding inside the callback replies before commit, and a transient-error retry would then send twice.

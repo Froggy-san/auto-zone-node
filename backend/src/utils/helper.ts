@@ -100,7 +100,8 @@ export function processReqQuery({
 
   return filtersObj;
 }
-
+export const formatNumberToFixed = (number: any, decimals: number = 4) =>
+  Number(Number(number).toFixed(decimals));
 // export function processReqQuery({
 //   query,
 //   excludedFields = [],

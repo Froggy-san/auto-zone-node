@@ -26,8 +26,6 @@ export const validate =
 
       // 3. Check if there are files to be deleted
       if (req.file || req.files) {
-        const logo = (req.body.logo || "") as string;
-        const image = req.body.image || "";
         const productImages = (req.body.productImages || []) as ProductImage[];
 
         const fileName = req.file ? req.file.originalname : "";

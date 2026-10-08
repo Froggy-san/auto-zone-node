@@ -1,0 +1,189 @@
+import z from "zod";
+import { objectIdSchema } from "./commen";
+import {
+  FULLFILLMENT_STATUS_VALUES,
+  SUPPLIER_INVOICE_STATUS,
+  SUPPLIER_PAYMENT_STATUS_VALUES,
+} from "../models/supplierInvoice.model";
+
+const itemSchema = z.object({
+  _id: objectIdSchema,
+  product: objectIdSchema,
+  orderedQuantity: z.coerce
+    .number()
+    .positive()
+    .positive("Ordered stock quantities must be greater than zero."),
+  receivedQuantity: z.coerce
+    .number()
+    .int()
+    .min(0, "Received stock quantities cannot be negative."),
+  costPriceBeforeTax: z.coerce.number().positive(),
+  discountPercentage: z.coerce.number().min(0).max(100).default(0),
+  taxRatePercentage: z.coerce.number().min(0).max(100).default(14), // Matches Egyptian standard VAT rate
+  isReturned: z.coerce.boolean().optional().default(false),
+  // Optional strategic retail modification selectors
+  newRetailPrice: z.coerce.number().positive().optional(),
+  newSalePrice: z.coerce.number().positive().min(0).optional(),
+  expiresAt: z.coerce.date().optional(),
+  note: z.string().optional(),
+});
+
+const withPriceRefinement = <T extends z.ZodTypeAny>(schema: T) =>
+  schema.superRefine((item: any, ctx) => {
+    if (item.newRetailPrice === undefined || item.newSalePrice === undefined)
+      return;
+    if (item.newRetailPrice <= item.newSalePrice) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["newSalePrice"],
+        message: "The new sale price must be lower than new retail price",
+      });
+    }
+  });
+//  .refine(
+//     (item) => {
+//       const orderedQuantity = item.orderedQuantity || 0;
+//       return orderedQuantity <= item.quantity;
+//     },
+//     {
+//       path: ["orderedQuantity"],
+//       message: "Ordered quantity must be lower or equal to the quantity",
+//     },
+//   );
+
+const createItemSchema = withPriceRefinement(
+  itemSchema.omit({
+    _id: true,
+  }),
+); // We are omitting the _id here because we are creating the invoice, the id will be present only while updating.
+
+export const createSupplierInvoiceSchema = z.object({
+  body: z.object({
+    supplierId: objectIdSchema.min(1, {
+      message:
+        "A valid supplier ID is required to associate this invoice with a supplier.",
+    }),
+    shippingAndFees: z.coerce.number().default(0),
+    // amountPaid: z.coerce.number().min(0).default(0),// this has been removed becasue now it's being calculated based on the financial transactions
+    status: z.enum(SUPPLIER_INVOICE_STATUS).default("draft"),
+    // fulfillmentStatus: z.enum(FULLFILLMENT_STATUS_VALUES).default("pending"),
+    // paymentStatus: z.enum(SUPPLIER_PAYMENT_STATUS_VALUES).default("unpaid"),
+    note: z.string().max(500).optional().or(z.literal("")),
+
+    // Line items configuration array
+    items: z.preprocess(
+      (val) => {
+        if (typeof val === "string") return JSON.parse(val);
+        return val;
+      },
+      z
+        .array(createItemSchema)
+        .min(
+          1,
+          "An invoice submission must contain at least 1 bought product item.",
+        ),
+    ),
+  }),
+});
+
+const updateItemSchema = itemSchema.omit({
+  costPriceBeforeTax: true,
+  discountPercentage: true,
+  taxRatePercentage: true,
+});
+
+export const updateSupplierInvoiceSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z
+    .object({
+      // amountPaid: z.coerce.number().min(0).optional(),
+
+      shippingAndFees: z.coerce.number().optional(),
+      // Optional, NOT default("draft"): with a default, any edit that didn't
+      // resend `status` silently reverted an approved invoice to draft and
+      // removed it from the supplier's totalUnpaidInvoices.
+      status: z.enum(SUPPLIER_INVOICE_STATUS).optional(),
+      // fulfillmentStatus: z.enum(FULLFILLMENT_STATUS_VALUES).optional(),
+      // isReturned: z.boolean().optional(),
+      lastKnownUpdatedAt: z.coerce
+        .date({ message: "Invalid timestamp format" })
+        .optional(),
+      items: z.array(updateItemSchema).optional(),
+      notes: z.string().max(500).optional().or(z.literal("")),
+    })
+    .refine((data) => Object.keys(data).length > 0, {
+      message:
+        "You must provide at least one modification parameter field to update.",
+    }),
+});
+
+export const addBoughtItemSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+    // productId: objectIdSchema,
+  }),
+  body: createItemSchema,
+});
+
+export const SupplierInvoiceWithItemParamsSchema = z.object({
+  invoiceId: objectIdSchema,
+  itemId: objectIdSchema,
+});
+export const updateSupplierItemSchema = z.object({
+  params: SupplierInvoiceWithItemParamsSchema,
+  body: itemSchema.refine((data) => Object.keys(data).length > 0, {
+    message:
+      "You must alter at least one item detail metric to execute this update.",
+  }),
+});
+
+export const deleteSupplierItemSchema = z.object({
+  params: SupplierInvoiceWithItemParamsSchema,
+  body: z.object({
+    shouldRemoveStock: z.coerce.boolean().optional().default(false),
+  }),
+});
+
+// Reuses structural payload criteria for total invoice deletions
+export const deleteSupplierInvoiceSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  // body: z.object({
+  //   shouldRemoveStock: z.coerce.boolean().optional().default(false),
+  // }),
+});
+
+export const AdjustSupplierItemCostSchema = z.object({
+  params: z.object({ invoiceId: objectIdSchema, itemId: objectIdSchema }),
+
+  body: withPriceRefinement(
+    z.object({
+      newCostPriceBeforeTax: z.coerce.number().min(0).optional(),
+      newDiscountPercentage: z.coerce.number().min(0).optional(),
+      newTaxPercentage: z.coerce.number().min(0).optional(),
+      newRetailPrice: z.coerce.number().min(0).optional(), // Optional: Admin wants to update selling price
+      newSalePrice: z.coerce.number().min(0).optional(), // Optional: Admin wants to update selling price
+      notes: z.string().optional(),
+    }),
+  ),
+});
+// Infer your request body type automatically!
+export type CreateSupplierInvoiceInput = z.infer<
+  typeof createSupplierInvoiceSchema
+>["body"];
+export type UpdateSupplierInvoiceInput = z.infer<
+  typeof updateSupplierInvoiceSchema
+>["body"];
+export type AddSupplierInvoiceItemInput = z.infer<
+  typeof addBoughtItemSchema
+>["body"];
+export type UpdateSupplierInvoiceItemInput = z.infer<
+  typeof updateSupplierItemSchema
+>["body"];
+
+export type AdjustSupplierItemCostInput = z.infer<
+  typeof AdjustSupplierItemCostSchema
+>["body"];
