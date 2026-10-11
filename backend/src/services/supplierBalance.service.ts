@@ -140,20 +140,35 @@ export const returnStoreCreditContribution = (ret: {
   );
 };
 
-/** How much a single note adds to each balance. */
+/**
+ * How much a single note adds to each balance.
+ *
+ * A credit note whose `refundMethod` is cash-like is NOT store credit: the
+ * supplier is paying that value back rather than letting it be spent, so
+ * counting it would claim spendable credit that does not exist. It leaves the
+ * balances entirely and is closed by `receiveCreditNoteRefund`.
+ */
 export const noteContribution = (note: {
   type: string;
   status: string;
   totalAmount: number;
   amountSettled?: number;
+  refundMethod?: string;
 }): Required<SupplierBalanceDelta> => {
   const isOpen = note.status === "open" || note.status === "partially_settled";
   const remaining = isOpen
     ? round2(Math.max(0, (note.totalAmount || 0) - (note.amountSettled || 0)))
     : 0;
-  return note.type === "debit"
-    ? { unpaidInvoices: remaining, storeCredit: 0 }
-    : { unpaidInvoices: 0, storeCredit: remaining };
+
+  if (note.type === "debit") {
+    return { unpaidInvoices: remaining, storeCredit: 0 };
+  }
+
+  //! Here we are deliberately ignoring a credit note that is being refunded in cash. It is not spendable credit, so it contributes nothing to the store credit balance.
+  //! The reason why we are comparing the "supplier_credit" doesn't matter because if the note is the type of "debit" it would be returned above, and given that we know for a fact that the note is of the type "credit", and if the refundMethod isn't set to "supplier_credit" meaning it's "cash", "bank" or "null" if it is null then
+  const isSpendable =
+    (note.refundMethod || "supplier_credit") === "supplier_credit";
+  return { unpaidInvoices: 0, storeCredit: isSpendable ? remaining : 0 };
 };
 
 // ============================================================================
@@ -230,6 +245,15 @@ export const computeSupplierBalances = async (
         $match: {
           supplier: id,
           status: { $in: ["open", "partially_settled"] },
+          // Mirrors noteContribution: a credit note the supplier is paying
+          // back in cash is not spendable credit, so it is excluded. Debit
+          // notes have no refundMethod, hence the null branch.
+          $or: [
+            { type: "debit" },
+            { refundMethod: "supplier_credit" },
+            { refundMethod: { $exists: false } },
+            { refundMethod: null },
+          ],
         },
       },
       {
@@ -446,6 +470,10 @@ export const allocateSupplierStoreCredit = async (
       supplier: supplierId,
       type: "credit",
       status: { $in: ["open", "partially_settled"] },
+      // Only spendable credit. A note awaiting a cash refund is settled by
+      // receiveCreditNoteRefund, not by being drawn down on an invoice.
+      // ($in with null also matches notes saved before the field existed.)
+      refundMethod: { $in: ["supplier_credit", null] },
     }).session(session),
   ]);
 

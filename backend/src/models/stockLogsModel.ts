@@ -66,7 +66,7 @@ export interface IStockLog extends Document {
 
 const StockLogSchema = new Schema<IStockLog>(
   {
-    product: { type: Schema.Types.ObjectId, ref: "products", required: true },
+    product: { type: Schema.Types.ObjectId, ref: "Product", required: true },
     change: { type: Number, required: true }, // e.g., -2 or +10
     isDeleted: {
       type: Boolean,
@@ -104,7 +104,7 @@ const StockLogSchema = new Schema<IStockLog>(
       enum: REFERENCE_TYPE_VALUES,
     },
     // Flexible: could be Service ID or Restock ID
-    user: { type: Schema.Types.ObjectId, ref: "users" }, // Who did it?
+    user: { type: Schema.Types.ObjectId, ref: "User" }, // Who did it?
   },
   { timestamps: true },
 );

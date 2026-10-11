@@ -8,9 +8,12 @@ import {
   deleteSupplierItem,
   getAllSupplierInvoices,
   getSupplierInvoice,
+  shortCloseSupplierItem,
   updateSupplierInvoice,
   updateSupplierItem,
 } from "../controllers/supplierInvoice.controller";
+import { receiveCreditNoteRefund } from "../controllers/financialTransaction.controller";
+import { receiveCreditNoteRefundSchema } from "../validators/financialTransaction.validator";
 import { validate } from "../middleware/validateMiddleware";
 import {
   addBoughtItemSchema,
@@ -20,6 +23,7 @@ import {
   updateSupplierItemSchema,
   deleteSupplierInvoiceSchema,
   AdjustSupplierItemCostSchema, // Added for completeness
+  shortCloseSupplierItemSchema,
 } from "../validators/supplierInvoice.validator";
 import { paramIdSchema } from "../validators/commen";
 
@@ -45,6 +49,24 @@ router.patch(
   "/:invoiceId/:itemId/cost",
   validate(AdjustSupplierItemCostSchema),
   adjustSupplierItemCost,
+);
+
+// Close a line the supplier will never finish delivering: credits the
+// undelivered units so fulfillment and payment can both resolve.
+router.patch(
+  "/:invoiceId/items/:itemId/short-close",
+  validate(shortCloseSupplierItemSchema),
+  shortCloseSupplierItem,
+);
+
+// Record cash the supplier paid back against a credit note raised from an
+// invoice. Lives on this router because debit/credit notes always belong to an
+// invoice and financialTransaction.routes.ts is not mounted yet; move it there
+// once it is.
+router.patch(
+  "/notes/:noteId/receive-refund",
+  validate(receiveCreditNoteRefundSchema),
+  receiveCreditNoteRefund,
 );
 // ==========================================
 // 🧾 Root Supplier Invoice Routes

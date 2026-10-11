@@ -49,6 +49,8 @@ export interface FreightLine {
   taxRatePercentage?: number;
   shippingAbsorbed?: number;
   isReturned?: boolean;
+  /** Short-closed: the rest of this line will never arrive. See the model. */
+  isShortClosed?: boolean;
 }
 
 /** The shape this module needs from an invoice. */
@@ -71,11 +73,20 @@ export const baseUnitCost = (line: FreightLine): number => {
 const activeLines = (items: FreightLine[]) =>
   items.filter((i) => !i.isReturned);
 
-/** Units still expected to arrive on this invoice. */
+/**
+ * Units still expected to arrive on this invoice.
+ *
+ * Short-closed lines contribute 0: nothing more is coming, so their
+ * undelivered units must not keep holding a share of the freight pool. That is
+ * what turns the leftover freight into `unallocatedFreight`.
+ */
 export const openQuantity = (items: FreightLine[]): number =>
   activeLines(items).reduce(
     (sum, i) =>
-      sum + Math.max(0, (i.orderedQuantity || 0) - (i.receivedQuantity || 0)),
+      sum +
+      (i.isShortClosed
+        ? 0
+        : Math.max(0, (i.orderedQuantity || 0) - (i.receivedQuantity || 0))),
     0,
   );
 
@@ -128,23 +139,20 @@ export const freightToAbsorb = (
 ): number => (newlyReceivedQty <= 0 ? 0 : round2(newlyReceivedQty * rate));
 
 /**
- * The line's share of the invoice: base cost on everything ordered, plus the
- * freight its received units froze, plus the current rate applied to units
- * still to come. A returned line carries no freight.
+ * What the supplier billed for this line: base cost (cost - discount + tax)
+ * on everything ordered.
+ *
+ * Freight is deliberately EXCLUDED. The supplier bills line amounts plus one
+ * freight line; spreading that freight into line totals is an internal costing
+ * decision, not a billing fact. Keeping it out makes this number STABLE: it
+ * moves only when this line changes its own cost or quantity, never because
+ * another line on the invoice was received, added or deleted.
+ *
+ * For what the goods actually cost to land on the shelf, use
+ * `shippingAbsorbed`, `receivedLineValue()` or `receivedUnitLandedCost()`.
  */
-export const lineNetTotal = (line: FreightLine, rate: number): number => {
-  if (line.isReturned) {
-    return round2(baseUnitCost(line) * (line.orderedQuantity || 0));
-  }
-  const ordered = line.orderedQuantity || 0;
-  const received = Math.min(line.receivedQuantity || 0, ordered);
-  const unreceived = Math.max(0, ordered - received);
-  return round2(
-    baseUnitCost(line) * ordered +
-      (line.shippingAbsorbed || 0) +
-      rate * unreceived,
-  );
-};
+export const lineNetTotal = (line: FreightLine): number =>
+  round2(baseUnitCost(line) * (line.orderedQuantity || 0));
 
 /**
  * Landed cost per received unit for this line: base cost plus the freight those

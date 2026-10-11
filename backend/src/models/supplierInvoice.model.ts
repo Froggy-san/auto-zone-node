@@ -53,6 +53,23 @@ export interface IInvoiceItem {
    * that have not arrived yet. See src/services/invoiceShipping.service.ts.
    */
   shippingAbsorbed: number;
+  /**
+   * SHORT-CLOSED. The supplier will never deliver the rest of this line, so it
+   * is closed at whatever actually arrived.
+   *
+   * `orderedQuantity` is left untouched (it is what the supplier billed, and an
+   * approved invoice never rewrites its own totals). Instead this flag tells
+   * the rest of the system to stop waiting:
+   *   - fulfillment treats the line as satisfied at `receivedQuantity`
+   *   - the freight pool stops counting the undelivered units as "still to
+   *     arrive", so their share becomes `unallocatedShipping`
+   *   - a credit DebitCreditNote carries the value of the undelivered goods
+   * See `shortCloseSupplierItem`.
+   */
+  isShortClosed?: boolean;
+  /** Units written off when the line was short-closed (ordered - received). */
+  shortClosedQuantity?: number;
+  shortClosedAt?: Date;
   originalRetailPriceBaseline?: number;
   newRetailPrice?: number;
   newSalePrice?: number;
@@ -103,7 +120,7 @@ export interface ISupplierInvoice extends Document {
 
 const invoiceItemSchema = new Schema(
   {
-    product: { type: Schema.Types.ObjectId, ref: "products", required: true },
+    product: { type: Schema.Types.ObjectId, ref: "Product", required: true },
     orderedQuantity: {
       type: Number,
       required: true,
@@ -119,6 +136,10 @@ const invoiceItemSchema = new Schema(
     netLineTotal: { type: Number, required: true },
     // Frozen freight — see IInvoiceItem.shippingAbsorbed. Server-managed only.
     shippingAbsorbed: { type: Number, default: 0, min: 0 },
+    // Short-close — see IInvoiceItem.isShortClosed. Server-managed only.
+    isShortClosed: { type: Boolean, default: false },
+    shortClosedQuantity: { type: Number, default: 0, min: 0 },
+    shortClosedAt: { type: Date },
     isReturned: { type: Boolean, default: false },
     expiresAt: { type: Date },
     note: String,
@@ -128,7 +149,7 @@ const invoiceItemSchema = new Schema(
 
 const supplierInvoiceSchema = new Schema<ISupplierInvoice>(
   {
-    createdBy: { type: mongoose.Types.ObjectId, ref: "users", required: true },
+    createdBy: { type: mongoose.Types.ObjectId, ref: "User", required: true },
 
     fulfilledAt: {
       type: Date,
@@ -233,7 +254,7 @@ supplierInvoiceSchema.index({
 });
 
 export const SupplierInvoice = mongoose.model<ISupplierInvoice>(
-  "supplierInvoices",
+  "SupplierInvoice",
   supplierInvoiceSchema,
 );
 // export type FulfillmentStatus =

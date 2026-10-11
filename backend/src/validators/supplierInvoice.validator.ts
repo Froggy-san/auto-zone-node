@@ -5,6 +5,7 @@ import {
   SUPPLIER_INVOICE_STATUS,
   SUPPLIER_PAYMENT_STATUS_VALUES,
 } from "../models/supplierInvoice.model";
+import { SUPPLIER_REFUND_METHODS } from "../models/supplierReturn.model";
 
 const itemSchema = z.object({
   _id: objectIdSchema,
@@ -156,6 +157,20 @@ export const deleteSupplierInvoiceSchema = z.object({
   // }),
 });
 
+// Short-closing a line takes no amounts: the undelivered quantity is derived
+// from (orderedQuantity - receivedQuantity) server side, so the client cannot
+// credit itself an arbitrary number of units.
+export const shortCloseSupplierItemSchema = z.object({
+  params: z.object({ invoiceId: objectIdSchema, itemId: objectIdSchema }),
+  body: z.object({
+    // How the supplier makes good the part you have ALREADY PAID for.
+    // Whatever is still outstanding on the invoice is always offset against
+    // it first; only the excess follows this choice. See the controller.
+    refundMethod: z.enum(SUPPLIER_REFUND_METHODS).default("supplier_credit"),
+    notes: z.string().trim().max(500).optional(),
+  }),
+});
+
 export const AdjustSupplierItemCostSchema = z.object({
   params: z.object({ invoiceId: objectIdSchema, itemId: objectIdSchema }),
 
@@ -186,4 +201,8 @@ export type UpdateSupplierInvoiceItemInput = z.infer<
 
 export type AdjustSupplierItemCostInput = z.infer<
   typeof AdjustSupplierItemCostSchema
+>["body"];
+
+export type ShortCloseSupplierItemInput = z.infer<
+  typeof shortCloseSupplierItemSchema
 >["body"];

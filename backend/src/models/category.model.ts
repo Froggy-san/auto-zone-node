@@ -37,4 +37,4 @@ categorySchema.pre("find", function (next) {
   this.populate("productTypes");
   
 });
-export const Category = model<ICategory>("categories", categorySchema);
+export const Category = model<ICategory>("Category", categorySchema);

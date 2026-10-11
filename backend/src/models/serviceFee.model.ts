@@ -17,13 +17,13 @@ const ServiceFeesSchema = new Schema<IServiceFee>(
   {
     service: {
       type: mongoose.Types.ObjectId,
-      ref: "services",
+      ref: "Service",
       required: true,
     },
 
     category: {
       type: mongoose.Types.ObjectId,
-      ref: "categories",
+      ref: "Category",
       required: true,
     },
     price: {
@@ -51,4 +51,4 @@ const ServiceFeesSchema = new Schema<IServiceFee>(
   },
 );
 
-export const ServiceFee = model<IServiceFee>("serviceFees", ServiceFeesSchema);
+export const ServiceFee = model<IServiceFee>("ServiceFee", ServiceFeesSchema);

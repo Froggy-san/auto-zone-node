@@ -68,12 +68,12 @@ const carSchema = new Schema<ICar>(
     },
     user: {
       type: Schema.Types.ObjectId,
-      ref: "users",
+      ref: "User",
       required: [true, "A car must belong to a client"],
     },
     carGeneration: {
       type: Schema.Types.ObjectId,
-      ref: "carGenerations",
+      ref: "CarGeneration",
       required: [true, "A car must have a specific generation/model"],
     },
     mainImageName: {
@@ -97,11 +97,11 @@ const carSchema = new Schema<ICar>(
 //       // select: "name image"x, // 👈 Only get what you need for the UI
 //       populate: {
 //         path: "carModel",
-//         model: "carModels",
+//         model: "CarModel",
 //         // select: "name",
 //         populate: {
 //           path: "carMaker",
-//           model: "carMakers",
+//           model: "CarMaker",
 //           // select: "name logo",
 //         },
 //       },
@@ -113,4 +113,4 @@ const carSchema = new Schema<ICar>(
 //   ]);
 // });
 
-export const Car = model<ICar>("cars", carSchema);
+export const Car = model<ICar>("Car", carSchema);

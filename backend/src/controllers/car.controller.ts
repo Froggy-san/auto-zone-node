@@ -177,11 +177,11 @@ export const getCars = getAll(Car, [
     select: "name image",
     populate: {
       path: "carModel",
-      model: "carModels",
+      model: "CarModel",
       select: "name image",
       populate: {
         path: "carMaker",
-        model: "carMakers",
+        model: "CarMaker",
         select: "name logo",
       },
     },
@@ -198,13 +198,13 @@ export const getCarAndRelated = catchAsync(
 
     const generationPopOpts = {
       path: "carGeneration",
-      model: "carGenerations",
+      model: "CarGeneration",
       populate: {
         path: "carModel",
-        model: "carModels",
+        model: "CarModel",
         populate: {
           path: "carMaker",
-          model: "carMakers",
+          model: "CarMaker",
         },
       },
     };
@@ -230,15 +230,15 @@ export const getCarAndRelated = catchAsync(
       user: car.user,
     }).populate({
       path: "carGeneration",
-      model: "carGenerations",
+      model: "CarGeneration",
       select: "name image",
       populate: {
         path: "carModel",
-        model: "carModels",
+        model: "CarModel",
         select: "name image",
         populate: {
           path: "carMaker",
-          model: "carMakers",
+          model: "CarMaker",
           select: "logo name",
         },
       },

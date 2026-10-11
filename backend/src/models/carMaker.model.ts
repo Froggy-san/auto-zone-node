@@ -34,8 +34,8 @@ export const carMakerSchema = new Schema(
 );
 
 carMakerSchema.virtual("carModels", {
-  ref: "carModels",
+  ref: "CarModel",
   localField: "_id",
   foreignField: "carMaker",
 });
-export const CarMaker = model<ICarMaker>("carMakers", carMakerSchema);
+export const CarMaker = model<ICarMaker>("CarMaker", carMakerSchema);

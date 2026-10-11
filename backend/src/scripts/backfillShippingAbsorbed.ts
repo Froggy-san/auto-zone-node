@@ -9,6 +9,10 @@
  * under: a flat `shippingAndFees / Σ orderedQuantity`. (`unallocatedShipping`
  * needs no backfill — it is a virtual, derived from these numbers on read.)
  *
+ * It also rewrites `netLineTotal` as base cost only. Old rows had the
+ * allocated freight baked into it, which is what made a line total shift
+ * whenever a different line on the invoice changed.
+ *
  * It does NOT touch stock, WAC or any total: `grandTotal` never depended on the
  * allocation, so supplier balances are unaffected.
  *
@@ -26,7 +30,10 @@ dotenv.config({ path: "./.env" });
 
 import { SupplierInvoice } from "../models/supplierInvoice.model";
 import { formatNumberToFixed } from "../utils/helper";
-import { unallocatedFreight } from "../services/invoiceShipping.service";
+import {
+  lineNetTotal,
+  unallocatedFreight,
+} from "../services/invoiceShipping.service";
 
 const isDryRun = process.argv.includes("--dry-run");
 
@@ -68,6 +75,15 @@ const run = async () => {
         item.shippingAbsorbed = expected;
         touched = true;
       }
+
+      // netLineTotal no longer carries freight: old rows baked the allocated
+      // shipping into it, which made the line total move whenever another line
+      // changed. Recompute it as base cost only (cost - discount + tax).
+      const expectedNet = lineNetTotal(item);
+      if (formatNumberToFixed(item.netLineTotal || 0, 2) !== expectedNet) {
+        item.netLineTotal = expectedNet;
+        touched = true;
+      }
     }
 
     if (!touched) {
@@ -80,6 +96,7 @@ const run = async () => {
       `${isDryRun ? "[dry]" : "[set]"} ${invoice.invoiceNumber}: ` +
         `rate ${formatNumberToFixed(rate, 4)}/unit, ` +
         `absorbed ${invoice.items.map((i) => i.shippingAbsorbed).join("/")}` +
+        `, netLineTotal ${invoice.items.map((i) => i.netLineTotal).join("/")}` +
         // Derived, so this is a read-out rather than something being written.
         `, unallocated ${unallocatedFreight({ shippingAndFees: shipping, items: invoice.items })}`,
     );

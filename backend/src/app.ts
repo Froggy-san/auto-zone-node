@@ -15,7 +15,7 @@ import productTypeRouter from "./routes/productType.routes";
 import carMakerRouter from "./routes/carMaker.routes";
 import carModelRouter from "./routes/carModel.routes";
 import categoryRouter from "./routes/category.routes";
-import userRouter from "./routes/userRoutes";
+import userRouter from "./routes/user.routes";
 import carRouter from "./routes/car.routes";
 import carGenerationRouter from "./routes/carGeneration.routes";
 import productSoldRoueter from "./routes/productSold.routes";

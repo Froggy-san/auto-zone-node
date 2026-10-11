@@ -16,6 +16,6 @@ export const ProductBrandSchema = new Schema({
 });
 
 export const ProductBrand = model<IProductBrand>(
-  "productBrands",
+  "ProductBrand",
   ProductBrandSchema,
 );

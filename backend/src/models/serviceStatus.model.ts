@@ -35,6 +35,6 @@ const ServiceStatusSchema = new Schema<IServiceStatus>(
 );
 
 export const ServiceStatus = model<IServiceStatus>(
-  "serviceStatuses",
+  "ServiceStatus",
   ServiceStatusSchema,
 );

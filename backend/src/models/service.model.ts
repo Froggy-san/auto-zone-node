@@ -46,18 +46,18 @@ const ServiceSchema = new Schema<IService>(
     },
     user: {
       type: mongoose.Types.ObjectId,
-      ref: "users",
+      ref: "User",
       required: true,
     },
 
     car: {
       type: mongoose.Types.ObjectId,
-      ref: "cars",
+      ref: "Car",
       required: true,
     },
     serviceStatus: {
       type: mongoose.Types.ObjectId,
-      ref: "serviceStatuses",
+      ref: "ServiceStatus",
       required: true,
     },
     odometer: {
@@ -67,7 +67,7 @@ const ServiceSchema = new Schema<IService>(
     technician: [
       {
         type: mongoose.Schema.Types.ObjectId,
-        ref: "users", // 👈 Make sure this matches your exact Model name string!
+        ref: "User", // 👈 Make sure this matches your exact Model name string!
       },
     ],
     subTotal: {
@@ -132,13 +132,13 @@ const ServiceSchema = new Schema<IService>(
 );
 
 ServiceSchema.virtual("serviceFees", {
-  ref: "serviceFees",
+  ref: "ServiceFee",
   foreignField: "service",
   localField: "_id",
 });
 
 ServiceSchema.virtual("productsSold", {
-  ref: "productsSold",
+  ref: "ProductSold",
   foreignField: "service",
   localField: "_id",
 });
@@ -188,4 +188,4 @@ ServiceSchema.pre("validate", async function () {
 //   }
 // });
 
-export const Service = model<IService>("services", ServiceSchema);
+export const Service = model<IService>("Service", ServiceSchema);

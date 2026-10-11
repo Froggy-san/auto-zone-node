@@ -22,13 +22,13 @@ const ProductSoldSchema = new Schema<IProductSold>(
   {
     service: {
       type: mongoose.Types.ObjectId,
-      ref: "services",
+      ref: "Service",
       required: true,
     },
 
     product: {
       type: mongoose.Types.ObjectId,
-      ref: "products",
+      ref: "Product",
       required: true,
     },
     unitCostAtSale: {
@@ -76,6 +76,6 @@ const ProductSoldSchema = new Schema<IProductSold>(
 );
 
 export const ProductSold = model<IProductSold>(
-  "productsSold",
+  "ProductSold",
   ProductSoldSchema,
 );

@@ -32,8 +32,10 @@ import { SupplierInvoice } from "../models/supplierInvoice.model";
 import { determinePaymentStatus } from "./supplierInvoice.controller";
 import { Service } from "../models/service.model";
 import { Supplier } from "../models/supplier.model";
+import { DebitCreditNote } from "../models/debitCreditNote.model";
 import {
   PaySupplierInvoiceInput,
+  ReceiveCreditNoteRefundInput,
   ReceiveSupplierRefundInput,
 } from "../validators/financialTransaction.validator";
 import { formatNumberToFixed } from "../utils/helper";
@@ -458,6 +460,101 @@ export const issueServiceRefund = catchAsync(
 
     return res.status(200).json({
       message: "Refund issued successfully",
+      data: result,
+    });
+  },
+);
+
+/**
+ * Records CASH the supplier pays back against a CREDIT NOTE.
+ *
+ * Only for notes whose `refundMethod` is cash-like. A `supplier_credit` note is
+ * never "refunded": it is spent on a future invoice through
+ * `paySupplierInvoice`, which is a settlement, not a receipt.
+ *
+ * Balances are deliberately untouched. A cash-refund note was never counted
+ * toward `availableStoreCredit` (you cannot spend money that has not arrived)
+ * and it does not affect accounts payable, so the only records are the ledger
+ * row and the note closing out.
+ */
+export const receiveCreditNoteRefund = catchAsync(
+  async (req: Request, res: Response) => {
+    const { noteId } = req.params;
+    const { amount, refundMethod, notes }: ReceiveCreditNoteRefundInput =
+      req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const note = await DebitCreditNote.findById(noteId).session(session);
+      if (!note) throw new AppError("Credit note not found", 404);
+
+      if (note.type !== "credit") {
+        throw new AppError(
+          `Note ${note.noteNumber} is a debit note: it is money you owe the supplier, not money coming back. Pay it instead.`,
+          400,
+        );
+      }
+
+      if (note.refundMethod === "supplier_credit") {
+        throw new AppError(
+          `Note ${note.noteNumber} is store credit, not a cash refund. Spend it by paying an invoice with "supplier_credit".`,
+          400,
+        );
+      }
+
+      const refundAmount = round2(amount);
+      const remaining = round2(note.totalAmount - (note.amountSettled || 0));
+
+      if (remaining <= 0) {
+        throw new AppError(
+          `Note ${note.noteNumber} has already been settled in full.`,
+          400,
+        );
+      }
+      if (refundAmount > remaining) {
+        throw new AppError(
+          `Cannot log ${refundAmount}. The supplier only owes ${remaining} on note ${note.noteNumber}.`,
+          400,
+        );
+      }
+
+      // The note says how the refund was agreed; the body may say how the
+      // money actually arrived (agreed cash, paid by bank transfer).
+      const actualMethod = refundMethod ?? note.refundMethod;
+
+      // Real money in, reversing part of a purchase: refund_in, never income.
+      const [transaction] = await FinancialTransaction.create(
+        [
+          {
+            transactionType: "refund_in",
+            amount: refundAmount,
+            paymentMethod: actualMethod,
+            referenceType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+            referenceId: note._id,
+            description: `Cash refund received against credit note ${note.noteNumber}.`,
+            notes,
+            recordedBy: user._id,
+          },
+        ],
+        { session },
+      );
+
+      note.amountSettled = round2((note.amountSettled || 0) + refundAmount);
+
+      // Fully repaid in cash is a terminal state the hook leaves alone;
+      // anything less and the hook derives "partially_settled".
+      if (note.amountSettled >= note.totalAmount - 0.01) {
+        note.status = "refunded_in_cash";
+      }
+      await note.save({ session });
+
+      return { creditNote: note, transaction };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Refund recorded against the credit note",
       data: result,
     });
   },

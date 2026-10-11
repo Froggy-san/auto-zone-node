@@ -27,7 +27,7 @@ export const carModelSchema = new Schema(
     },
     carMaker: {
       type: mongoose.Types.ObjectId,
-      ref: "carMakers",
+      ref: "CarMaker",
     },
   },
   {
@@ -37,14 +37,14 @@ export const carModelSchema = new Schema(
   },
 );
 carModelSchema.virtual("generations", {
-  ref: "carGenerations",
+  ref: "CarGeneration",
   localField: "_id",
   foreignField: "carModel",
 });
 
 // carModelSchema.virtual("carMaker", {
-//   ref: "carMakers",
+//   ref: "CarMaker",
 //   localField: "carMaker",
 //   foreignField: "_id",
 // });
-export const Model = model<ICarModel>("carModels", carModelSchema);
+export const Model = model<ICarModel>("CarModel", carModelSchema);

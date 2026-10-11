@@ -11,12 +11,16 @@ import mongoose from "mongoose";
 import { AppError } from "../utils/appError";
 import { Product } from "../models/product.model";
 
-import StockLogs, { StockChangeReason } from "../models/stockLogsModel";
+import StockLogs, {
+  IStockLog,
+  StockChangeReason,
+} from "../models/stockLogsModel";
 import { updateProductsStock, UpdateStock } from "./product.controller";
 import {
   AddSupplierInvoiceItemInput,
   AdjustSupplierItemCostInput,
   CreateSupplierInvoiceInput,
+  ShortCloseSupplierItemInput,
   UpdateSupplierInvoiceInput,
   UpdateSupplierInvoiceItemInput,
 } from "../validators/supplierInvoice.validator";
@@ -32,6 +36,7 @@ import {
   syncSupplierBalances,
 } from "../services/supplierBalance.service";
 import {
+  baseUnitCost,
   computeInvoiceTotals,
   currentFreightRate,
   freightToAbsorb,
@@ -70,10 +75,21 @@ export function determinePaymentStatus(
   return "unpaid";
 }
 export function determineSupplierInvoiceFulfillmentStatus(
-  items: { orderedQuantity: number; receivedQuantity: number }[],
+  items: {
+    orderedQuantity: number;
+    receivedQuantity: number;
+    isShortClosed?: boolean;
+  }[],
 ) {
-  // Implementation for determining fulfillment status
-  const totalOrdered = items.reduce((acc, i) => acc + i.orderedQuantity, 0);
+  // A short-closed line is DONE at whatever arrived: the supplier will never
+  // ship the rest, so it must not hold the invoice at "partially-received"
+  // forever. Its ordered quantity stays untouched on the document (that is
+  // what was billed) and is simply not counted as outstanding here.
+  const totalOrdered = items.reduce(
+    (acc, i) =>
+      acc + (i.isShortClosed ? i.receivedQuantity : i.orderedQuantity),
+    0,
+  );
   const totalReceived = items.reduce((acc, i) => acc + i.receivedQuantity, 0);
 
   if (totalReceived === 0 || !items.length) {
@@ -156,14 +172,13 @@ export const createSupplierInvoice = catchAsync(
           dbProducts.map((p) => [p._id.toString(), p]),
         );
 
-        // 2. Initialize Accrual Metrics
-        let subTotal = 0;
-        let totalTax = 0;
-        let totalDiscount = 0;
-        let grandTotal = 0;
+        // NOTE: no running subTotal/totalTax/totalDiscount/grandTotal here.
+        // The invoice totals are computed once from the finished item list by
+        // computeInvoiceTotals() below, which is also the only place that knows
+        // grandTotal must include the full shippingAndFees.
 
         const productsStockUpdates: any[] = [];
-        const logs: any[] = [];
+        const logs: Partial<IStockLog>[] = [];
         const items: AddItemProps[] = [];
 
         const totalNumberOfItems = body.items.reduce(
@@ -212,13 +227,6 @@ export const createSupplierInvoice = catchAsync(
               (item.taxRatePercentage || 0)) /
             100;
 
-          const totalLineGrossPrice = lineCostPerUnit * lineOrderedQty;
-
-          const totalLineDiscountAmount = lineDiscPerUnit * lineOrderedQty;
-
-          // Calculated line tax amount using correct adjusted baseline
-          const totalLineTaxAmount = lineTaxPerUnit * lineOrderedQty;
-
           // FREEZE FREIGHT: the units arriving right now absorb their share of
           // shipping permanently. Later edits elsewhere on this invoice must
           // never move it again. See services/invoiceShipping.service.ts.
@@ -227,28 +235,20 @@ export const createSupplierInvoice = catchAsync(
             shippingCostPerUnit,
           );
 
-          // Calculate the absolute isolated net total for just this single line item
-          const totalLineShippingAndFees = lineOrderedQty * shippingCostPerUnit;
-          const absoluteNetLineTotal =
-            totalLineGrossPrice -
-            totalLineDiscountAmount +
-            totalLineTaxAmount +
-            totalLineShippingAndFees;
-
-          //  Calculate the netLineTotal for each item and push it to the items to be saved in the invoice
+          //  Calculate the netLineTotal for each item and push it to the items
+          //  to be saved in the invoice. Freight is NOT part of it: it lives on
+          //  shippingAbsorbed so the line total cannot move when another line
+          //  is received, added or deleted. See invoiceShipping.service.ts.
           items.push({
             ...item,
             product: dbProduct._id.toString(),
             originalRetailPriceBaseline: dbProduct.listPrice,
-            netLineTotal: formatNumberToFixed(absoluteNetLineTotal, 2),
+            netLineTotal: lineNetTotal({
+              ...item,
+              orderedQuantity: lineOrderedQty,
+            }),
             shippingAbsorbed: lineShippingAbsorbed,
           });
-
-          // Increment Global Aggregations
-          subTotal += totalLineGrossPrice;
-          totalDiscount += totalLineDiscountAmount;
-          totalTax += totalLineTaxAmount;
-          grandTotal += absoluteNetLineTotal;
 
           // 4. Calculate Inventory Costs (Only pool values for stock that is actually received)
           const totalLineGrossPriceRec = lineCostPerUnit * lineReceivedQty;
@@ -720,7 +720,7 @@ export const updateSupplierInvoice = catchAsync(
           itemCopy.shippingAbsorbed = freightAfter;
           const freightDelta = freightAfter - freightBefore;
 
-          itemCopy.netLineTotal = lineNetTotal(itemCopy, freightRate);
+          itemCopy.netLineTotal = lineNetTotal(itemCopy);
 
           if (!itemCopy.isReturned) {
             calcSubTotal += lineGross;
@@ -2246,16 +2246,7 @@ export const addBoughtItem = catchAsync(
               );
             }
 
-            const itemOrderedQty = Number(i.orderedQuantity) || 0;
             const itemReceivedQty = Number(i.receivedQuantity) || 0;
-
-            const itemCostPerUnit = i.costPriceBeforeTax;
-            const itemDiscPerUnit =
-              (itemCostPerUnit * (i.discountPercentage || 0)) / 100;
-            const itemTaxPerUnit =
-              ((itemCostPerUnit - itemDiscPerUnit) *
-                (i.taxRatePercentage || 0)) /
-              100;
 
             // Only the brand-new line absorbs freight here; existing lines keep
             // exactly what they froze when their goods arrived.
@@ -2268,7 +2259,7 @@ export const addBoughtItem = catchAsync(
 
             const lineReceivedTotal = receivedLineValue(i);
 
-            i.netLineTotal = lineNetTotal(i, freightRate);
+            i.netLineTotal = lineNetTotal(i);
 
             // calcSubTotal += itemCostPerUnit * itemOrderedQty;
             // calcDiscount += itemDiscPerUnit * itemOrderedQty;
@@ -2666,17 +2657,9 @@ export const updateSupplierItem = catchAsync(
                 404,
               );
 
-            const itemOrderedQty = Number(i.orderedQuantity) || 0;
-            const itemCostPerUnit = i.costPriceBeforeTax;
-            const itemDiscPerUnit =
-              (itemCostPerUnit * (i.discountPercentage || 0)) / 100;
-            const itemTaxPerUnit =
-              ((itemCostPerUnit - itemDiscPerUnit) *
-                (i.taxRatePercentage || 0)) /
-              100;
-            // Base cost on everything ordered, plus the freight this line
-            // actually froze, plus today's rate on units still to come.
-            i.netLineTotal = lineNetTotal(i, freightRate);
+            // What the supplier billed for this line: base cost only. Freight
+            // lives on shippingAbsorbed; see invoiceShipping.service.ts.
+            i.netLineTotal = lineNetTotal(i);
             const newLineReceivedTotal = receivedLineValue(i);
 
             // Only aggregate financial totals for active items
@@ -3051,11 +3034,9 @@ export const deleteSupplierItem = catchAsync(
         // deleted line is returned to the pool: if units are still expected it
         // will be absorbed by them, and if nothing is left to receive it is
         // recorded as unallocatedShipping below.
-        const freightRateAfterDelete = currentFreightRate(supplierInvoice);
-
         for (const item of supplierInvoice.items) {
           if (!item.isReturned) {
-            item.netLineTotal = lineNetTotal(item, freightRateAfterDelete);
+            item.netLineTotal = lineNetTotal(item);
           }
         }
 
@@ -5936,3 +5917,229 @@ The Debit Note status changes to "paid".
 //     }
 //   },
 // );
+
+// ============================================================================
+// SHORT-CLOSE A LINE
+// ============================================================================
+/**
+ * The supplier will never deliver the rest of a line: you ordered 10, 7 came,
+ * and the other 3 are not coming. Without this, the invoice sits at
+ * `partially-received` forever, and at `partially_paid` forever if anything was
+ * paid, because `determinePaymentStatus` compares against a grandTotal that
+ * still includes the 3 undelivered units.
+ *
+ * APPROVED INVOICES ONLY. On a draft or submitted invoice there is no liability
+ * yet, so the admin simply edits `orderedQuantity` down with
+ * `updateSupplierItem`. Once approved, `grandTotal` is what the supplier billed
+ * and never changes, so the correction has to live on another document.
+ *
+ * What this does:
+ *  1. Flags the line `isShortClosed`, which makes fulfillment treat it as done
+ *     at `receivedQuantity` and drops its undelivered units out of the freight
+ *     pool. The freight that was waiting for them can no longer be capitalised,
+ *     so it surfaces as `invoice.unallocatedShipping`.
+ *  2. Raises a CREDIT note for the goods value of the undelivered units (base
+ *     cost only: the freight shipped with the goods that did arrive, so it is
+ *     not credited back).
+ *  3. Applies that credit to THIS invoice, up to whatever is still outstanding
+ *     on it, which is what lets the document reach `paid`. The same
+ *     "apply first, spill the remainder" rule returns follow.
+ *
+ * `refundMethod` decides what happens to the remainder only:
+ *   - "supplier_credit" (default): spendable store credit on any future
+ *     invoice from this supplier.
+ *   - cash-like: the supplier pays it back. It is NOT counted as store credit
+ *     until the money lands, which `receiveCreditNoteRefund` records.
+ *
+ * It never changes what is offset against this invoice, because that part is
+ * simply not paying for goods that never came. A cash refund is only
+ * meaningful for value you already handed over, which is exactly the
+ * remainder: choosing cash on an unpaid invoice therefore does nothing, and
+ * that is correct.
+ *
+ * Stock is never touched, because these units never arrived.
+ */
+export const shortCloseSupplierItem = catchAsync(
+  async (req: Request, res: Response) => {
+    const { invoiceId, itemId } = req.params;
+    const { refundMethod, notes }: ShortCloseSupplierItemInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized action, Please log in", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const invoice =
+        await SupplierInvoice.findById(invoiceId).session(session);
+      if (!invoice) throw new AppError("Supplier invoice not found", 404);
+
+      if (invoice.status !== "approved") {
+        throw new AppError(
+          `Short-closing is only for approved invoices. This invoice is '${invoice.status}', so edit the ordered quantity directly instead.`,
+          400,
+        );
+      }
+
+      const item = invoice.items.find((i) => i._id.toString() === itemId);
+      if (!item) throw new AppError("Item not found in this invoice", 404);
+
+      if (item.isReturned) {
+        throw new AppError(
+          "This line is marked as returned, so there is nothing outstanding to close.",
+          400,
+        );
+      }
+      if (item.isShortClosed) {
+        throw new AppError("This line has already been short-closed.", 400);
+      }
+
+      const ordered = Number(item.orderedQuantity) || 0;
+      const received = Number(item.receivedQuantity) || 0;
+      const undelivered = ordered - received;
+
+      if (undelivered <= 0) {
+        throw new AppError(
+          "Nothing to short-close: this line has been received in full.",
+          400,
+        );
+      }
+
+      // Snapshot what this invoice owes BEFORE any change (see supplierBalance.service).
+      const unpaidBefore = invoiceUnpaidContribution(invoice);
+
+      // 1. Value of the goods that will never arrive. Base cost only: the
+      //    freight belonged to the shipment that did turn up, and the share
+      //    these units were holding becomes unallocated instead.
+      const unitCost = baseUnitCost(item);
+      const creditValue = formatNumberToFixed(unitCost * undelivered, 2);
+
+      if (creditValue <= 0) {
+        throw new AppError(
+          "The undelivered units carry no value to credit, so there is nothing to short-close.",
+          400,
+        );
+      }
+
+      // 2. Close the line.
+      item.isShortClosed = true;
+      item.shortClosedQuantity = undelivered;
+      item.shortClosedAt = new Date();
+
+      // 3. Credit note for the undelivered goods.
+      const note = new DebitCreditNote({
+        type: "credit",
+        supplier: invoice.supplierId,
+        referenceInvoice: invoice._id,
+        items: [
+          {
+            product: item.product,
+            invoiceItemId: item._id,
+            quantityAffected: undelivered,
+            // The unit cost did not change here, the quantity did. So the
+            // "new" cost of these units is nil: they are not being paid for.
+            oldNetUnitCost: formatNumberToFixed(unitCost, 4),
+            newNetUnitCost: 0,
+            differencePerUnit: formatNumberToFixed(unitCost, 4),
+            lineTotalDifference: creditValue,
+          },
+        ],
+        totalAmount: creditValue,
+        // How the supplier makes good anything left after offsetting this
+        // invoice: spendable store credit, or money back.
+        refundMethod,
+        reason:
+          notes ||
+          `Short-closed ${undelivered} undelivered unit(s) on invoice ${invoice.invoiceNumber}`,
+        createdBy: user._id,
+      });
+
+      // 4. Apply the credit to this invoice first, up to what is still owed.
+      const outstanding = formatNumberToFixed(
+        invoice.grandTotal - (invoice.amountPaid || 0),
+        2,
+      );
+      const appliedToInvoice = formatNumberToFixed(
+        Math.max(0, Math.min(creditValue, outstanding)),
+        2,
+      );
+      const spillover = formatNumberToFixed(creditValue - appliedToInvoice, 2);
+
+      // The hook derives open / partially_settled / settled from this.
+      note.amountSettled = appliedToInvoice;
+      await note.save({ session });
+
+      let transaction = null;
+      if (appliedToInvoice > 0) {
+        invoice.amountPaid = formatNumberToFixed(
+          (invoice.amountPaid || 0) + appliedToInvoice,
+          2,
+        );
+
+        // A settlement with no cash behind it, traceable to the note it was
+        // drawn from, exactly how spending store credit is recorded elsewhere.
+        [transaction] = await FinancialTransaction.create(
+          [
+            {
+              transactionType: "expense",
+              amount: appliedToInvoice,
+              paymentMethod: "supplier_credit",
+              referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+              referenceId: invoice._id,
+              appliedCreditDocumentType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+              appliedCreditDocumentId: note._id,
+              description: `Credit note ${note.noteNumber} applied to invoice ${invoice.invoiceNumber} for ${undelivered} undelivered unit(s).`,
+              notes,
+              recordedBy: user._id,
+            },
+          ],
+          { session },
+        );
+      }
+
+      // 5. Both statuses can resolve now.
+      invoice.fulfillmentStatus = determineSupplierInvoiceFulfillmentStatus(
+        invoice.items,
+      );
+      if (invoice.fulfillmentStatus === "received") {
+        invoice.fulfilledAt = new Date();
+      }
+      invoice.paymentStatus = determinePaymentStatus(
+        invoice.amountPaid,
+        invoice.grandTotal,
+      );
+
+      await invoice.save({ session });
+
+      // 6. Supplier balances. AP drops by whatever the credit settled. The
+      //    spillover only becomes spendable store credit when that is how the
+      //    supplier is making it good; if they are refunding cash it stays off
+      //    the balances until the money lands (receiveCreditNoteRefund).
+      const spilloverIsStoreCredit = refundMethod === "supplier_credit";
+      await syncSupplierBalances(
+        invoice.supplierId,
+        {
+          unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
+          storeCredit: spilloverIsStoreCredit ? spillover : 0,
+        },
+        session,
+      );
+
+      return {
+        invoice,
+        creditNote: note,
+        undeliveredQuantity: undelivered,
+        creditValue,
+        appliedToInvoice,
+        refundMethod,
+        storeCreditCreated: spilloverIsStoreCredit ? spillover : 0,
+        cashRefundExpected: spilloverIsStoreCredit ? 0 : spillover,
+        unallocatedShipping: invoice.unallocatedShipping,
+        transaction,
+      };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: `Line short-closed. ${result.undeliveredQuantity} undelivered unit(s) credited.`,
+      data: result,
+    });
+  },
+);

@@ -19,7 +19,7 @@ const productTypeSchema = new Schema(
     },
     category: {
       type: mongoose.Types.ObjectId,
-      ref: "categories",
+      ref: "Category",
     },
     image: {
       type: String,
@@ -32,6 +32,6 @@ const productTypeSchema = new Schema(
 );
 
 export const ProductType = model<IProductType>(
-  "productTypes",
+  "ProductType",
   productTypeSchema,
 );

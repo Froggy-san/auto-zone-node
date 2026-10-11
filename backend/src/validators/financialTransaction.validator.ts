@@ -36,6 +36,20 @@ export const receiveSupplierRefundSchema = z.object({
   }),
 });
 
+// Cash arriving against a credit note the supplier agreed to pay back.
+export const receiveCreditNoteRefundSchema = z.object({
+  params: z.object({
+    noteId: objectIdSchema,
+  }),
+  body: z.object({
+    amount: moneyAmount,
+    // Optional: how the money actually arrived. Defaults to what the note
+    // says was agreed. Cash-like only, since store credit is spent, not paid.
+    refundMethod: z.enum(CASH_REFUND_METHODS).optional(),
+    notes: z.string().trim().optional(),
+  }),
+});
+
 export const paySupplierInvoiceSchema = z.object({
   params: z.object({
     invoiceId: objectIdSchema,
@@ -59,4 +73,8 @@ export type PaySupplierInvoiceInput = z.infer<
 
 export type ReceiveSupplierRefundInput = z.infer<
   typeof receiveSupplierRefundSchema
+>["body"];
+
+export type ReceiveCreditNoteRefundInput = z.infer<
+  typeof receiveCreditNoteRefundSchema
 >["body"];

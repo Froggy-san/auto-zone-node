@@ -104,30 +104,30 @@ const productSchema = new Schema<IProduct>(
     // Relationships (SQL Foreign Keys -> MongoDB References)
     category: {
       type: Schema.Types.ObjectId,
-      ref: "categories",
+      ref: "Category",
     },
     productType: {
       type: Schema.Types.ObjectId,
-      ref: "productType",
+      ref: "ProductType",
     },
     productBrand: {
       type: Schema.Types.ObjectId,
-      ref: "productBrands",
+      ref: "ProductBrand",
     },
     carMaker: {
       type: Schema.Types.ObjectId,
-      ref: "carMakers",
+      ref: "CarMaker",
       required: false,
     },
     carModel: {
       type: Schema.Types.ObjectId,
-      ref: "carModels",
+      ref: "CarModel",
       required: false,
     },
     generations: [
       {
         type: Schema.Types.ObjectId,
-        ref: "carGenerations", // Ensure this matches your Generation model name
+        ref: "CarGeneration", // Ensure this matches your Generation model name
       },
     ],
     productImages: [productImageSchema], // This is an array of subdocuments, not references
@@ -163,18 +163,18 @@ productSchema.pre("save", function () {
 //     return next();
 //   }
 
-//   this.populate({ path: "category", model: "categories" })
-//     .populate({ path: "productType", model: "productTypes" })
-//     .populate({ path: "productBrand", model: "productBrands" })
-//     .populate({ path: "carMaker", model: "carMakers" })
-//     .populate({ path: "carModel", model: "carModels" })
+//   this.populate({ path: "category", model: "Category" })
+//     .populate({ path: "productType", model: "ProductType" })
+//     .populate({ path: "productBrand", model: "ProductBrand" })
+//     .populate({ path: "carMaker", model: "CarMaker" })
+//     .populate({ path: "carModel", model: "CarModel" })
 //     .populate({
 //       path: "generations",
-//       model: "carGenerations",
+//       model: "CarGeneration",
 //     });
 // });
 
-export const Product = model<IProduct>("products", productSchema);
+export const Product = model<IProduct>("Product", productSchema);
 
 /*
 ok, i like the idea alot but am forced to put it aside along with the other middlewares where we set the serviceStatus and the isAvailable middleware, becasue currently i have alot to do in the front, but i want you to put those in mind for later, i will diffidently do them later, but for now, i can't seem to access this route router.get(

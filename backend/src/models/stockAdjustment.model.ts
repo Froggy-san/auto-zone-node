@@ -120,6 +120,6 @@ stockAdjustmentSchema.pre("validate", async function () {
 });
 
 export const StockAdjustment = mongoose.model<IStockAdjustment>(
-  "stockAdjustment",
+  "StockAdjustment",
   stockAdjustmentSchema,
 );

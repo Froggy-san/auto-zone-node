@@ -1,6 +1,10 @@
 import mongoose, { Schema, Document, Types } from "mongoose";
 import { Counter } from "./counter.model";
 import { MODEL_NAMES } from "../@types/modelNames";
+import {
+  SUPPLIER_REFUND_METHODS,
+  SupplierRefundMethod,
+} from "./supplierReturn.model";
 
 /**
  * Settlement lifecycle of a note. The same enum serves both note types:
@@ -56,6 +60,22 @@ export interface IDebitCreditNote extends Document {
    */
   amountSettled: number;
   readonly remainingAmount: number; // Virtual: totalAmount − amountSettled
+
+  /**
+   * CREDIT NOTES ONLY: how the supplier is going to make the remaining value
+   * good. Same vocabulary a SupplierReturn uses.
+   *
+   *  - "supplier_credit" (default): the remainder is spendable store credit.
+   *    It counts toward `Supplier.availableStoreCredit` and can be drawn by
+   *    `paySupplierInvoice`.
+   *  - cash-like (cash / bank_transfer / stripe): the supplier is paying it
+   *    back instead. The remainder is deliberately NOT counted as store credit
+   *    (you cannot spend money that has not arrived) and is recorded by
+   *    `receiveCreditNoteRefund` when it does.
+   *
+   * Ignored on debit notes, which are money the garage owes.
+   */
+  refundMethod: SupplierRefundMethod;
 
   status: NoteSettlementStatus;
 
@@ -114,6 +134,12 @@ const debitCreditNoteSchema = new Schema<IDebitCreditNote>(
       type: Number,
       default: 0,
       min: 0,
+    },
+    // See IDebitCreditNote.refundMethod. Credit notes only.
+    refundMethod: {
+      type: String,
+      enum: SUPPLIER_REFUND_METHODS,
+      default: "supplier_credit",
     },
     status: {
       type: String,

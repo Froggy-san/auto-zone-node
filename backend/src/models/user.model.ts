@@ -104,7 +104,7 @@ export const userSchema = new Schema<IUser>(
 );
 
 userSchema.virtual("cars", {
-  ref: "cars",
+  ref: "Car",
   foreignField: "user",
   localField: "_id",
 });
@@ -172,4 +172,4 @@ userSchema.methods.createPasswordResetToken = function () {
   return token;
 };
 
-export const User = model<IUser>("users", userSchema);
+export const User = model<IUser>("User", userSchema);
