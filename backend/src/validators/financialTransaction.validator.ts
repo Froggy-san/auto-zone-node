@@ -1,6 +1,9 @@
 import z from "zod";
 import { CASH_PAYMENT_METHODS } from "../models/financialTransaction.model";
-import { CASH_REFUND_METHODS } from "../models/supplierReturn.model";
+import {
+  CASH_REFUND_METHODS,
+  SUPPLIER_REFUND_METHODS,
+} from "../models/supplierReturn.model";
 import { objectIdSchema } from "./commen";
 
 // Methods allowed when paying a supplier invoice: real money, or store credit.
@@ -50,6 +53,65 @@ export const receiveCreditNoteRefundSchema = z.object({
   }),
 });
 
+// A customer paying, or being refunded on, a service ticket. The controller
+// also rejects non-cash methods: store credit is a supplier-side concept.
+export const servicePaymentSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z.object({
+    amount: moneyAmount,
+    paymentMethod: z.enum(CASH_PAYMENT_METHODS),
+    notes: z.string().trim().optional(),
+  }),
+});
+
+// Paying a debit note: money the garage owes on top of an invoice. Cash, or
+// store credit drawn FIFO from the supplier's credit documents.
+export const payDebitNoteSchema = z.object({
+  params: z.object({
+    noteId: objectIdSchema,
+  }),
+  body: z.object({
+    amount: moneyAmount,
+    paymentMethod: z.enum(SUPPLIER_INVOICE_PAYMENT_METHODS),
+    notes: z.string().trim().optional(),
+  }),
+});
+
+// Forgiving a tiny leftover invoice balance. No amount: the server uses the
+// exact outstanding figure, capped by MAX_WRITE_OFF_LIMIT.
+export const writeOffSupplierInvoiceSchema = z.object({
+  params: z.object({
+    invoiceId: objectIdSchema,
+  }),
+  body: z.object({
+    notes: z.string().trim().max(500).optional(),
+  }),
+});
+
+// Cancelling a ledger row. No amount or target: a reversal always mirrors the
+// original exactly, which is the point.
+export const reverseFinancialTransactionSchema = z.object({
+  params: z.object({
+    transactionId: objectIdSchema,
+  }),
+  body: z.object({
+    notes: z.string().trim().max(500).optional(),
+  }),
+});
+
+// Correcting how a credit note will be made good. The only field on a note
+// that may change after creation; see the controller for why.
+export const updateCreditNoteRefundMethodSchema = z.object({
+  params: z.object({
+    noteId: objectIdSchema,
+  }),
+  body: z.object({
+    refundMethod: z.enum(SUPPLIER_REFUND_METHODS),
+  }),
+});
+
 export const paySupplierInvoiceSchema = z.object({
   params: z.object({
     invoiceId: objectIdSchema,
@@ -77,4 +139,18 @@ export type ReceiveSupplierRefundInput = z.infer<
 
 export type ReceiveCreditNoteRefundInput = z.infer<
   typeof receiveCreditNoteRefundSchema
+>["body"];
+
+export type UpdateCreditNoteRefundMethodInput = z.infer<
+  typeof updateCreditNoteRefundMethodSchema
+>["body"];
+
+export type PayDebitNoteInput = z.infer<typeof payDebitNoteSchema>["body"];
+
+export type WriteOffSupplierInvoiceInput = z.infer<
+  typeof writeOffSupplierInvoiceSchema
+>["body"];
+
+export type ReverseFinancialTransactionInput = z.infer<
+  typeof reverseFinancialTransactionSchema
 >["body"];

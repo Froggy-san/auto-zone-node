@@ -19,33 +19,51 @@
  * after the client had already been told a rolled-back write succeeded.
  */
 import { Request, Response } from "express";
+import { Types } from "mongoose";
 import { AppError } from "../utils/appError";
+import { MAX_WRITE_OFF_LIMIT } from "../constants";
 import { catchAsync } from "../utils/catchAsync";
 import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { SupplierReturn } from "../models/supplierReturn.model";
 import {
   FinancialTransaction,
   isCashPaymentMethod,
+  TransactionType,
 } from "../models/financialTransaction.model";
 import { MODEL_NAMES } from "../@types/modelNames";
 import { SupplierInvoice } from "../models/supplierInvoice.model";
 import { determinePaymentStatus } from "./supplierInvoice.controller";
 import { Service } from "../models/service.model";
+import { getAll, getOne } from "../utils/controllerFactory";
 import { Supplier } from "../models/supplier.model";
 import { DebitCreditNote } from "../models/debitCreditNote.model";
 import {
+  PayDebitNoteInput,
   PaySupplierInvoiceInput,
   ReceiveCreditNoteRefundInput,
   ReceiveSupplierRefundInput,
+  ReverseFinancialTransactionInput,
+  UpdateCreditNoteRefundMethodInput,
+  WriteOffSupplierInvoiceInput,
 } from "../validators/financialTransaction.validator";
 import { formatNumberToFixed } from "../utils/helper";
 import {
   allocateSupplierStoreCredit,
   invoiceUnpaidContribution,
+  noteContribution,
+  returnPendingRefundContribution,
+  returnStoreCreditContribution,
+  SupplierBalanceDelta,
   syncSupplierBalances,
 } from "../services/supplierBalance.service";
 
 const round2 = (n: number) => formatNumberToFixed(n || 0, 2);
+
+// Read-only views of the ledger. Rows are never edited or deleted, so there is
+// deliberately no update/delete here — corrections go through
+// reverseFinancialTransaction.
+export const getAllFinancialTransactions = getAll(FinancialTransaction);
+export const getFinancialTransaction = getOne(FinancialTransaction);
 
 // ============================================================================
 // SUPPLIER SIDE
@@ -58,9 +76,9 @@ const round2 = (n: number) => formatNumberToFixed(n || 0, 2);
  * A `supplier_credit` return is never "refunded": it becomes store credit when
  * it is completed (updateReturnStatus) and is consumed by paySupplierInvoice.
  *
- * Does not touch the supplier's balances. A cash refund settles the RETURN
- * directly; the original invoice (and so totalUnpaidInvoices) is unaffected,
- * and no store credit is involved.
+ * Accounts payable and store credit are untouched: a cash refund settles the
+ * RETURN, not the original invoice, and no credit is involved. What it does
+ * reduce is `pendingSupplierRefunds` — the money we were waiting on.
  */
 export const receiveSupplierRefund = catchAsync(
   async (req: Request, res: Response) => {
@@ -129,10 +147,21 @@ export const receiveSupplierRefund = catchAsync(
       );
 
       // 4. Update the return. The model hook derives refundStatus from this.
+      const pendingBefore = returnPendingRefundContribution(supplierReturn);
       supplierReturn.refundAmountReceived = round2(
         (supplierReturn.refundAmountReceived || 0) + refundAmount,
       );
       await supplierReturn.save({ session });
+
+      // 5. The money arrived, so it is no longer a receivable.
+      await syncSupplierBalances(
+        supplierReturn.supplier,
+        {
+          pendingRefunds:
+            returnPendingRefundContribution(supplierReturn) - pendingBefore,
+        },
+        session,
+      );
 
       return { supplierReturn, transaction };
     });
@@ -472,10 +501,9 @@ export const issueServiceRefund = catchAsync(
  * never "refunded": it is spent on a future invoice through
  * `paySupplierInvoice`, which is a settlement, not a receipt.
  *
- * Balances are deliberately untouched. A cash-refund note was never counted
- * toward `availableStoreCredit` (you cannot spend money that has not arrived)
- * and it does not affect accounts payable, so the only records are the ledger
- * row and the note closing out.
+ * Accounts payable and store credit are untouched: a cash-refund note was
+ * never counted as spendable credit. What it reduces is
+ * `pendingSupplierRefunds`, the money we were waiting on.
  */
 export const receiveCreditNoteRefund = catchAsync(
   async (req: Request, res: Response) => {
@@ -540,6 +568,7 @@ export const receiveCreditNoteRefund = catchAsync(
         { session },
       );
 
+      const pendingBefore = noteContribution(note).pendingRefunds;
       note.amountSettled = round2((note.amountSettled || 0) + refundAmount);
 
       // Fully repaid in cash is a terminal state the hook leaves alone;
@@ -549,12 +578,625 @@ export const receiveCreditNoteRefund = catchAsync(
       }
       await note.save({ session });
 
+      // The money arrived, so it stops being a receivable.
+      await syncSupplierBalances(
+        note.supplier,
+        {
+          pendingRefunds: noteContribution(note).pendingRefunds - pendingBefore,
+        },
+        session,
+      );
+
       return { creditNote: note, transaction };
     });
 
     return res.status(200).json({
       status: "success",
       message: "Refund recorded against the credit note",
+      data: result,
+    });
+  },
+);
+
+/**
+ * Corrects how a CREDIT NOTE will be made good: spendable store credit, or
+ * cash the supplier pays back.
+ *
+ * This is the only field on a note that can be changed after the fact, and
+ * deliberately so. The amounts and the items are a record of what was agreed
+ * with the supplier; if those are wrong the fix is another note, not a rewrite
+ * of history. `refundMethod` is different: it is a decision about the future,
+ * and picking the wrong one is an easy mistake to make.
+ *
+ * It moves real balances, which is why it needs its own endpoint rather than a
+ * generic update:
+ *   supplier_credit -> cash   the remainder stops being spendable and becomes
+ *                             money we are waiting on
+ *   cash -> supplier_credit   the opposite
+ *
+ * Anything already settled stays settled: only the REMAINDER moves between the
+ * two buckets.
+ */
+export const updateCreditNoteRefundMethod = catchAsync(
+  async (req: Request, res: Response) => {
+    const { noteId } = req.params;
+    const { refundMethod }: UpdateCreditNoteRefundMethodInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const note = await DebitCreditNote.findById(noteId).session(session);
+      if (!note) throw new AppError("Credit note not found", 404);
+
+      if (note.type !== "credit") {
+        throw new AppError(
+          `Note ${note.noteNumber} is a debit note: it is money you owe, so there is no refund method to choose.`,
+          400,
+        );
+      }
+
+      if (note.status === "refunded_in_cash") {
+        throw new AppError(
+          `Note ${note.noteNumber} has already been refunded in cash and cannot be changed.`,
+          400,
+        );
+      }
+
+      const remaining = round2(note.totalAmount - (note.amountSettled || 0));
+      if (remaining <= 0) {
+        throw new AppError(
+          `Note ${note.noteNumber} is fully settled, so changing its refund method would have no effect.`,
+          400,
+        );
+      }
+
+      if (note.refundMethod === refundMethod) {
+        throw new AppError(
+          `Note ${note.noteNumber} is already set to '${refundMethod}'.`,
+          400,
+        );
+      }
+
+      // Snapshot both buckets BEFORE the switch; the remainder moves from one
+      // to the other (see supplierBalance.service).
+      const before = noteContribution(note);
+
+      note.refundMethod = refundMethod;
+      await note.save({ session });
+
+      const after = noteContribution(note);
+      await syncSupplierBalances(
+        note.supplier,
+        {
+          storeCredit: after.storeCredit - before.storeCredit,
+          pendingRefunds: after.pendingRefunds - before.pendingRefunds,
+        },
+        session,
+      );
+
+      return {
+        creditNote: note,
+        remainderMoved: remaining,
+        storeCreditChange: round2(after.storeCredit - before.storeCredit),
+        pendingRefundChange: round2(
+          after.pendingRefunds - before.pendingRefunds,
+        ),
+      };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: `Credit note refund method set to ${refundMethod}`,
+      data: result,
+    });
+  },
+);
+
+// ============================================================================
+// PAYING A DEBIT NOTE
+// ============================================================================
+/**
+ * Settles a DEBIT note: money the garage owes on top of an invoice, raised when
+ * a cost correction went the supplier's way.
+ *
+ * Open debit notes count toward `totalUnpaidInvoices`, so without this they sit
+ * in accounts payable forever. The invoice they reference is untouched: it was
+ * already settled on its own terms, and the note is the new open document.
+ *
+ * Payable in cash or with store credit, same as an invoice. Store credit is
+ * drawn FIFO across the supplier's credit documents, one ledger row per
+ * document, so every unit of credit spent names where it came from.
+ */
+export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
+  const { noteId } = req.params;
+  const { amount, paymentMethod, notes }: PayDebitNoteInput = req.body;
+  const user = req.user;
+  if (!user) throw new AppError("Unauthorized", 401);
+
+  const result = await runTransactionWithRetry(async (session) => {
+    const note = await DebitCreditNote.findById(noteId).session(session);
+    if (!note) throw new AppError("Debit note not found", 404);
+
+    if (note.type !== "debit") {
+      throw new AppError(
+        `Note ${note.noteNumber} is a credit note: it is money owed TO you, not by you. Spend it on an invoice or record the refund instead.`,
+        400,
+      );
+    }
+
+    const payment = round2(amount);
+    const outstanding = round2(note.totalAmount - (note.amountSettled || 0));
+
+    if (outstanding <= 0) {
+      throw new AppError(
+        `Note ${note.noteNumber} is already paid in full.`,
+        400,
+      );
+    }
+    if (payment > outstanding) {
+      throw new AppError(
+        `Cannot pay ${payment}. Only ${outstanding} is outstanding on note ${note.noteNumber}.`,
+        400,
+      );
+    }
+
+    // Snapshot what this note contributes to AP before paying it down.
+    const before = noteContribution(note);
+
+    // Store credit is drawn from the supplier's credit documents, which
+    // throws if there is not enough to cover it.
+    const allocations =
+      paymentMethod === "supplier_credit"
+        ? await allocateSupplierStoreCredit(note.supplier, payment, session)
+        : [];
+
+    note.amountSettled = round2((note.amountSettled || 0) + payment);
+    await note.save({ session });
+
+    const settles = {
+      transactionType: "expense" as const,
+      referenceType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+      referenceId: note._id,
+      recordedBy: user._id,
+    };
+
+    const rows =
+      allocations.length > 0
+        ? allocations.map((a) => ({
+            ...settles,
+            amount: a.amount,
+            paymentMethod: "supplier_credit" as const,
+            appliedCreditDocumentType: a.documentType,
+            appliedCreditDocumentId: a.documentId,
+            description: `Store credit from ${a.documentNumber} applied to debit note ${note.noteNumber}.`,
+            notes,
+          }))
+        : [
+            {
+              ...settles,
+              amount: payment,
+              paymentMethod,
+              description: `Payment applied to debit note ${note.noteNumber}.`,
+              notes,
+            },
+          ];
+
+    const transactions = await FinancialTransaction.insertMany(rows, {
+      session,
+    });
+
+    const after = noteContribution(note);
+    await syncSupplierBalances(
+      note.supplier,
+      {
+        unpaidInvoices: after.unpaidInvoices - before.unpaidInvoices,
+        storeCredit: allocations.length > 0 ? -payment : 0,
+      },
+      session,
+    );
+
+    return { debitNote: note, transactions, creditAllocations: allocations };
+  });
+
+  return res.status(200).json({
+    status: "success",
+    message: "Payment applied to the debit note",
+    data: result,
+  });
+});
+
+// ============================================================================
+// WRITING OFF AN INVOICE BALANCE
+// ============================================================================
+/**
+ * Forgives a tiny leftover balance so an invoice can close.
+ *
+ * Same idea as the supplier-return write-off, and capped by the same
+ * MAX_WRITE_OFF_LIMIT: an invoice left a few cents short by rounding should not
+ * sit in accounts payable forever, but a real debt must not be written off
+ * either. Anything bigger is a credit note or an actual payment.
+ *
+ * Recorded as a `write_off` row, which moves no cash and is excluded from cash
+ * reports, and bumps `amountPaid` so determinePaymentStatus can reach "paid".
+ */
+export const writeOffSupplierInvoiceBalance = catchAsync(
+  async (req: Request, res: Response) => {
+    const { invoiceId } = req.params;
+    const { notes }: WriteOffSupplierInvoiceInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const invoice =
+        await SupplierInvoice.findById(invoiceId).session(session);
+      if (!invoice) throw new AppError("Invoice not found", 404);
+
+      if (invoice.status !== "approved") {
+        throw new AppError(
+          `Only approved invoices carry a balance to write off. This invoice is '${invoice.status}'.`,
+          400,
+        );
+      }
+
+      const outstanding = round2(
+        invoice.grandTotal - (invoice.amountPaid || 0),
+      );
+
+      if (outstanding <= 0) {
+        throw new AppError("This invoice has no outstanding balance.", 400);
+      }
+      if (outstanding > MAX_WRITE_OFF_LIMIT) {
+        throw new AppError(
+          `Balance (${outstanding}) exceeds the maximum allowed write-off (${MAX_WRITE_OFF_LIMIT}). Pay it, or raise a credit note if the supplier agrees it is not owed.`,
+          400,
+        );
+      }
+
+      const unpaidBefore = invoiceUnpaidContribution(invoice);
+
+      const [transaction] = await FinancialTransaction.create(
+        [
+          {
+            transactionType: "expense",
+            amount: outstanding,
+            paymentMethod: "write_off",
+            referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+            referenceId: invoice._id,
+            description: `Small balance write-off closing invoice ${invoice.invoiceNumber}.`,
+            notes,
+            recordedBy: user._id,
+          },
+        ],
+        { session },
+      );
+
+      invoice.amountPaid = round2((invoice.amountPaid || 0) + outstanding);
+      invoice.paymentStatus = determinePaymentStatus(
+        invoice.amountPaid,
+        invoice.grandTotal,
+      );
+      await invoice.save({ session });
+
+      await syncSupplierBalances(
+        invoice.supplierId,
+        { unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore },
+        session,
+      );
+
+      return { invoice, writtenOff: outstanding, transaction };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Balance written off and invoice closed",
+      data: result,
+    });
+  },
+);
+
+// ============================================================================
+// REVERSING A LEDGER ROW
+// ============================================================================
+/**
+ * Cancels a FinancialTransaction that should not have been recorded: a payment
+ * entered twice, a refund logged against the wrong document, cash recorded for
+ * the wrong amount.
+ *
+ * THE LEDGER IS APPEND-ONLY. Nothing is deleted and no amount is ever edited,
+ * because the row is evidence of what someone recorded and when. Instead:
+ *
+ *   1. a MIRROR row is written with the opposite transactionType and the same
+ *      amount, linked to the original by `reversalOf`;
+ *   2. the original is stamped with `reversedByTransaction`, which both marks
+ *      it void and stops it being reversed twice;
+ *   3. everything the original moved is walked back — the document it settled,
+ *      any credit document it drew from, and the supplier balances.
+ *
+ * Step 3 is the part that matters: a reversal that only wrote the mirror row
+ * would balance the ledger while leaving the invoice still marked paid.
+ *
+ * To correct an amount, reverse the row and record the right one. There is
+ * deliberately no "edit".
+ */
+
+/** expense <-> refund_in, income <-> refund_out. Keeps amounts positive. */
+const MIRROR_TRANSACTION_TYPE: Record<TransactionType, TransactionType> = {
+  expense: "refund_in",
+  refund_in: "expense",
+  income: "refund_out",
+  refund_out: "income",
+};
+
+export const reverseFinancialTransaction = catchAsync(
+  async (req: Request, res: Response) => {
+    const { transactionId } = req.params;
+    const { notes }: ReverseFinancialTransactionInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const original =
+        await FinancialTransaction.findById(transactionId).session(session);
+      if (!original) throw new AppError("Transaction not found", 404);
+
+      if (original.reversedByTransaction) {
+        throw new AppError("This transaction has already been reversed.", 400);
+      }
+      if (original.reversalOf) {
+        throw new AppError(
+          "This transaction is itself a reversal. Record a fresh transaction instead of reversing a reversal.",
+          400,
+        );
+      }
+      // 200
+      const amount = round2(original.amount);
+
+      // Guards against walking a document into a negative number, which means
+      // it has moved on since (e.g. the credit was already re-spent).
+      const pull = (current: number, label: string) => {
+        const next = round2((current || 0) - amount);
+        if (next < -0.01) {
+          throw new AppError(
+            `Cannot reverse: ${label} is only ${round2(current || 0)}, so removing ${amount} would leave it negative. The document has changed since this transaction was recorded.`,
+            400,
+          );
+        }
+        return Math.max(0, next);
+      };
+
+      const balanceDelta: SupplierBalanceDelta = {};
+      let affected: Record<string, unknown> = {};
+
+      // ---- restore a credit document this row drew store credit from -------
+      // Puts store credit back on the document it was DRAWN FROM. Only rows
+      // that spent credit have one, so for every other row this returns
+      // immediately. The document here is never the one the switch below
+      // walks back: `referenceId` is what was settled, while
+      // `appliedCreditDocumentId` is where the credit came from.
+      const restoreCreditSource = async () => {
+        if (
+          original.paymentMethod !== "supplier_credit" ||
+          !original.appliedCreditDocumentId
+        ) {
+          return;
+        }
+
+        // Defensive: a row that claims to have settled a document using that
+        // same document as the credit source is nonsense, and walking it back
+        // twice would double-count.
+        if (
+          original.appliedCreditDocumentId.toString() ===
+          original.referenceId.toString()
+        ) {
+          return;
+        }
+
+        if (
+          original.appliedCreditDocumentType === MODEL_NAMES.SUPPLIER_RETURN
+        ) {
+          // 900 refund
+          // 500 credit applied
+          const ret = await SupplierReturn.findById(
+            original.appliedCreditDocumentId,
+          ).session(session);
+          if (!ret) throw new AppError("Credit source return not found", 404);
+
+          // 900 - 500 = 400
+          const creditBefore = returnStoreCreditContribution(ret);
+          // 500 - 200 = 300
+          ret.creditApplied = pull(ret.creditApplied || 0, "credit applied");
+          await ret.save({ session });
+          // now the returnStoreCreditContribution = 600 after the update
+          // so 600 - 400 = 200
+          balanceDelta.storeCredit =
+            (balanceDelta.storeCredit ?? 0) +
+            (returnStoreCreditContribution(ret) - creditBefore);
+          affected.creditSource = ret;
+          return;
+        }
+        // If the current document isn't a supplierReturn then it has to be a credit note, because a debit note can't be used as a payment inside a finanacial transaction entry therefore if the  original.paymentMethod !== "supplier_credit" inside the if condition above is true then it can't be a debit note.
+        const note = await DebitCreditNote.findById(
+          original.appliedCreditDocumentId,
+        ).session(session);
+        if (!note) throw new AppError("Credit source note not found", 404);
+
+        const before = noteContribution(note);
+        // 500 - 200 = 300
+        note.amountSettled = pull(note.amountSettled || 0, "amount settled");
+        if (note.status === "refunded_in_cash") note.status = "open";
+        await note.save({ session });
+
+        const after = noteContribution(note);
+
+        balanceDelta.storeCredit =
+          (balanceDelta.storeCredit ?? 0) +
+          (after.storeCredit - before.storeCredit);
+
+        //! Clarification: If the pedningRefund property is confsuing you, look inside the noteContribution function used above.
+
+        balanceDelta.pendingRefunds =
+          (balanceDelta.pendingRefunds ?? 0) +
+          (after.pendingRefunds - before.pendingRefunds);
+
+        affected.creditSource = note;
+      };
+
+      // ---- walk back the document this row settled -------------------------
+      let supplierId: Types.ObjectId | undefined;
+
+      switch (original.referenceType) {
+        case MODEL_NAMES.SUPPLIER_INVOICE: {
+          const invoice = await SupplierInvoice.findById(
+            original.referenceId,
+          ).session(session);
+          if (!invoice) throw new AppError("Invoice not found", 404);
+          supplierId = invoice.supplierId;
+
+          const unpaidBefore = invoiceUnpaidContribution(invoice);
+          invoice.amountPaid = pull(invoice.amountPaid || 0, "amount paid");
+          invoice.paymentStatus = determinePaymentStatus(
+            invoice.amountPaid,
+            invoice.grandTotal,
+          );
+          await invoice.save({ session });
+
+          balanceDelta.unpaidInvoices =
+            invoiceUnpaidContribution(invoice) - unpaidBefore;
+          affected.invoice = invoice;
+
+          // If this payment was made with store credit, hand that credit back.
+          await restoreCreditSource();
+          break;
+        }
+
+        case MODEL_NAMES.SUPPLIER_RETURN: {
+          const ret = await SupplierReturn.findById(
+            original.referenceId,
+          ).session(session);
+          if (!ret) throw new AppError("Supplier return not found", 404);
+          supplierId = ret.supplier;
+
+          // Covers both a received cash refund and a written-off shortfall:
+          // both moved refundAmountReceived.
+          const pendingBefore = returnPendingRefundContribution(ret);
+          ret.refundAmountReceived = pull(
+            ret.refundAmountReceived || 0,
+            "refund received",
+          );
+          await ret.save({ session });
+
+          balanceDelta.pendingRefunds =
+            returnPendingRefundContribution(ret) - pendingBefore;
+          affected.supplierReturn = ret;
+          break;
+        }
+
+        case MODEL_NAMES.DEBIT_CREDIT_NOTE: {
+          const note = await DebitCreditNote.findById(
+            original.referenceId,
+          ).session(session);
+          if (!note) throw new AppError("Note not found", 404);
+          supplierId = note.supplier;
+
+          const before = noteContribution(note);
+          note.amountSettled = pull(note.amountSettled || 0, "amount settled");
+          // A fully cash-refunded note is terminal, so reopen it before the
+          // hook re-derives the status from amountSettled.
+          if (note.status === "refunded_in_cash") note.status = "open";
+          await note.save({ session });
+          const after = noteContribution(note);
+
+          balanceDelta.unpaidInvoices =
+            after.unpaidInvoices - before.unpaidInvoices;
+
+          balanceDelta.storeCredit = after.storeCredit - before.storeCredit;
+
+          balanceDelta.pendingRefunds =
+            after.pendingRefunds - before.pendingRefunds;
+
+          affected.note = note;
+
+          // A debit note paid with store credit also drew from a DIFFERENT
+          // credit document (a return or a credit note), which has to go back
+          // too. That is a separate document from the note above, which is why
+          // both are pulled and saved.
+          await restoreCreditSource();
+          break;
+        }
+
+        case MODEL_NAMES.SERVICES: {
+          const service = await Service.findById(original.referenceId).session(
+            session,
+          );
+          if (!service) throw new AppError("Service ticket not found", 404);
+
+          // income means money came in, so reversing takes it back out;
+          // refund_out means money went back to the customer, so reversing
+          // puts it back on the ticket.
+          if (original.transactionType === "income") {
+            service.amountReceived = pull(
+              service.amountReceived || 0,
+              "amount received",
+            );
+          } else {
+            service.amountReceived = round2(
+              (service.amountReceived || 0) + amount,
+            );
+          }
+
+          if (service.amountReceived >= service.grandTotal - 0.01) {
+            service.paymentStatus = "paid";
+          } else if (service.amountReceived > 0) {
+            service.paymentStatus = "partially-paid";
+          } else {
+            service.paymentStatus = "unpaid";
+          }
+          await service.save({ session });
+          affected.service = service;
+          break;
+        }
+
+        default:
+          throw new AppError(
+            `Reversing a '${original.referenceType}' transaction is not supported yet.`,
+            400,
+          );
+      }
+
+      // ---- the mirror row, and void the original --------------------------
+      const [mirror] = await FinancialTransaction.create(
+        [
+          {
+            transactionType: MIRROR_TRANSACTION_TYPE[original.transactionType],
+            amount,
+            paymentMethod: original.paymentMethod,
+            referenceType: original.referenceType,
+            referenceId: original.referenceId,
+            appliedCreditDocumentType: original.appliedCreditDocumentType,
+            appliedCreditDocumentId: original.appliedCreditDocumentId,
+            reversalOf: original._id,
+            description: `Reversal of ${original.transactionType} ${amount} recorded on ${original.transactionDate.toISOString().slice(0, 10)}.`,
+            notes,
+            recordedBy: user._id,
+          },
+        ],
+        { session },
+      );
+
+      if (!mirror) throw new AppError("Failed to record the reversal", 500);
+      original.reversedByTransaction = mirror._id as Types.ObjectId;
+      await original.save({ session });
+
+      if (supplierId) {
+        await syncSupplierBalances(supplierId, balanceDelta, session);
+      }
+
+      return { reversal: mirror, reversed: original, affected };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Transaction reversed",
       data: result,
     });
   },

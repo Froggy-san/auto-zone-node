@@ -88,8 +88,16 @@ export const deriveSupplierRefundStatus = (
 
   return "partially_received";
 };
-// Should we refernce the product here or the supplier invoice sub-document id, or both?
+
 export interface ISupplierReturnItem {
+  /**
+   * The line's own id. Several lines may reference the SAME `invoiceItemId` on
+   * purpose — 5 units returned as defective at full refund and 2 as excess
+   * stock at a lower rate are one shipment but two lines, each with its own
+   * `reason` and `lineRestockingFee`. So this, not `invoiceItemId`, is what
+   * identifies a line when one is edited.
+   */
+  _id?: Types.ObjectId;
   invoiceItemId: Types.ObjectId;
   product: Types.ObjectId;
   quantity: number;
@@ -108,7 +116,20 @@ export interface ISupplierReturn extends Document {
   // Financial Totals
   subTotalRefund: number; // Sum of all items' netLineRefund
   returnShippingCost: number; // Shipping costs incurred to send it back
-  totalRestockingFees: number; // Any global restocking fees not attached to a specific line item
+  /**
+   * A restocking / handling fee the supplier charges for the WHOLE return,
+   * not tied to any one line. Supplied by the admin, same as
+   * `returnShippingCost`, and deducted once in `grandTotalRefund`.
+   *
+   * It is NOT the sum of the per-line `lineRestockingFee` values. Those are
+   * already deducted inside each `netLineRefund`, and therefore inside
+   * `subTotalRefund`, so adding them here too would deduct them twice and
+   * under-claim the refund. Use the `totalLineRestockingFees` virtual if you
+   * want that roll-up.
+   */
+  totalRestockingFees: number;
+  /** Virtual: Σ items[].lineRestockingFee, already inside subTotalRefund. */
+  readonly totalLineRestockingFees: number;
   grandTotalRefund: number; // subTotalRefund - returnShippingCost - totalRestockingFees
   /** CASH-LIKE returns only: money the supplier has actually paid back (incl. write-offs). */
   refundAmountReceived: number;
@@ -119,6 +140,9 @@ export interface ISupplierReturn extends Document {
 
   /** When the supplier accepted the return. For supplier_credit returns this is when the credit was granted (FIFO order). */
   completedAt?: Date;
+  shippedAt?: Date;
+  deliveredAt?: Date;
+  canceledAt?: Date;
 
   // Statuses
   returnStatus: SupplierReturnStatus;
@@ -246,6 +270,19 @@ const supplierReturnSchema = new Schema<ISupplierReturn>(
 
 //  Virtual for Remaining Credit
 
+// Roll-up of the per-line fees, derived so it can never disagree with the
+// items. Note these are ALREADY deducted inside subTotalRefund; this is for
+// display, not for arithmetic on the grand total.
+supplierReturnSchema.virtual("totalLineRestockingFees").get(function (
+  this: ISupplierReturn,
+) {
+  const total = (this.items || []).reduce(
+    (sum, item) => sum + (Number(item.lineRestockingFee) || 0),
+    0,
+  );
+  return Number(total.toFixed(2));
+});
+
 supplierReturnSchema.virtual("remainingCredit").get(function (
   this: ISupplierReturn,
 ) {
@@ -258,9 +295,6 @@ supplierReturnSchema.virtual("remainingCredit").get(function (
 
 // CHANGED to 'validate' so it runs before Mongoose checks for required fields
 supplierReturnSchema.pre("validate", async function () {
-  // We removed 'next' entirely. Because this is an async function,
-  // Mongoose automatically handles the promise resolution and error catching.
-
   if (this.refundMethod === "supplier_credit") {
     // 1. Ensure creditApplied has a starting value
     if (this.creditApplied == null) {

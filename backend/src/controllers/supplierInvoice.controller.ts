@@ -33,6 +33,7 @@ import { DebitCreditNote } from "../models/debitCreditNote.model";
 import { Supplier } from "../models/supplier.model";
 import {
   invoiceUnpaidContribution,
+  noteContribution,
   syncSupplierBalances,
 } from "../services/supplierBalance.service";
 import {
@@ -567,6 +568,16 @@ export const updateSupplierInvoice = catchAsync(
           const incomingInputItem = body.items?.find(
             (i) => i._id.toString() === itemCopy._id.toString(),
           );
+
+          // Same rule as updateSupplierItem: a short-closed line is settled
+          // against a credit note and must not be edited underneath it.
+          //! This line would block the updates for the list/sale price, i think it should only block updates for other properties
+          if (incomingInputItem && itemCopy.isShortClosed) {
+            throw new AppError(
+              `Line ${itemCopy._id} was short-closed and is settled, so it cannot be edited. Remove it from the payload to update the rest of the invoice.`,
+              400,
+            );
+          }
 
           const invoiceOriginalRetail = itemCopy.newRetailPrice ?? db.listPrice;
           const invoiceOriginalSale = itemCopy.newSalePrice ?? db.salePrice;
@@ -1902,7 +1913,16 @@ export const deleteSupplierInvoice = catchAsync(
           );
         }
 
-        //
+        // A short-closed line has a credit note pointing at this invoice.
+        // Deleting the invoice would leave that note referencing a document
+        // that no longer exists.
+        if (supplierInvoice.items.some((i) => i.isShortClosed)) {
+          throw new AppError(
+            "Cannot delete this invoice: one or more lines were short-closed, and the credit notes raised for them reference it.",
+            400,
+          );
+        }
+
         const someIsReceived = supplierInvoice.items.some(
           (i) => i.receivedQuantity > 0,
         );
@@ -2457,6 +2477,16 @@ export const updateSupplierItem = catchAsync(
             );
           }
 
+          // A short-closed line is settled: its undelivered units were credited
+          // out on a note. Changing the quantities or the cost now would leave
+          // that note describing something that no longer matches the line.
+          if (itemBeingUpdated.isShortClosed) {
+            throw new AppError(
+              `This line was short-closed (${itemBeingUpdated.shortClosedQuantity ?? 0} undelivered unit(s) credited), so it is settled and can no longer be edited. If goods unexpectedly arrived, receive them on a new invoice; to change the cost of the units you kept, use the cost adjustment endpoint.`,
+              400,
+            );
+          }
+
           // 1. Capture old state based strictly on RECEIVED values before applying payload
           const oldOrderedQty = itemBeingUpdated.orderedQuantity || 0;
           const oldReceivedQty = itemBeingUpdated.receivedQuantity || 0;
@@ -2877,6 +2907,16 @@ export const deleteSupplierItem = catchAsync(
           throw new AppError(
             `The item you are trying to delete doesn't exist`,
             404,
+          );
+        }
+
+        // A short-closed line has a credit note attached to it. Deleting the
+        // line would orphan that note: the credit would still be on the
+        // supplier with nothing on the invoice explaining it.
+        if (itemToRemove.isShortClosed) {
+          throw new AppError(
+            `This line was short-closed, so a credit note was raised against it and it must stay on the invoice as the record of what was billed and credited.`,
+            400,
           );
         }
 
@@ -3579,8 +3619,22 @@ export const adjustSupplierItemCost = catchAsync(
       const differencePerUnit =
         formattedNewNetUnitCost - currentEffectiveNetUnitCost;
 
-      // Financial difference is based on what we were billed for (orderedQty)
-      const supplierFinancialVariance = differencePerUnit * orderedQty;
+      // Financial difference is based on what we are actually being billed for.
+      //
+      // Normally that is orderedQty. On a SHORT-CLOSED line the undelivered
+      // units were already credited out on their own note, so only the units
+      // that arrived are still billable — correcting the price of units you
+      // were credited for would double-count the difference.
+      const billableQty = item.isShortClosed ? receivedQty : orderedQty;
+
+      if (billableQty === 0) {
+        throw new AppError(
+          "This line was short-closed with nothing received, so there is no billable quantity left to adjust.",
+          400,
+        );
+      }
+
+      const supplierFinancialVariance = differencePerUnit * billableQty;
 
       // WAC and COGS are based on physical inventory (receivedQty)
       const receivedTotalVariance = differencePerUnit * receivedQty;
@@ -3667,7 +3721,7 @@ export const adjustSupplierItemCost = catchAsync(
         items: [
           {
             product: item.product,
-            quantityAffected: orderedQty,
+            quantityAffected: billableQty,
             invoiceItemId: item._id,
             oldNetUnitCost: currentEffectiveNetUnitCost,
             newNetUnitCost: formattedNewNetUnitCost,
@@ -6112,12 +6166,17 @@ export const shortCloseSupplierItem = catchAsync(
       //    spillover only becomes spendable store credit when that is how the
       //    supplier is making it good; if they are refunding cash it stays off
       //    the balances until the money lands (receiveCreditNoteRefund).
-      const spilloverIsStoreCredit = refundMethod === "supplier_credit";
+      //    The note is brand new, so its own contribution IS the delta: the
+      //    unspent remainder lands in store credit or in pending cash
+      //    depending on refundMethod. Read from noteContribution() so this can
+      //    never disagree with what derive mode would recompute.
+      const noteDelta = noteContribution(note);
       await syncSupplierBalances(
         invoice.supplierId,
         {
           unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
-          storeCredit: spilloverIsStoreCredit ? spillover : 0,
+          storeCredit: noteDelta.storeCredit,
+          pendingRefunds: noteDelta.pendingRefunds,
         },
         session,
       );
@@ -6129,8 +6188,9 @@ export const shortCloseSupplierItem = catchAsync(
         creditValue,
         appliedToInvoice,
         refundMethod,
-        storeCreditCreated: spilloverIsStoreCredit ? spillover : 0,
-        cashRefundExpected: spilloverIsStoreCredit ? 0 : spillover,
+        remainder: spillover,
+        storeCreditCreated: noteDelta.storeCredit,
+        cashRefundExpected: noteDelta.pendingRefunds,
         unallocatedShipping: invoice.unallocatedShipping,
         transaction,
       };

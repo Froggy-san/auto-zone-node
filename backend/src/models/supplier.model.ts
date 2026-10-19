@@ -53,6 +53,18 @@ export interface ISupplier extends Document {
    */
   availableStoreCredit: number;
 
+  /**
+   * Cash the SUPPLIER still owes the garage and is paying back as money, not
+   * as credit:
+   *   Σ (grandTotalRefund − refundAmountReceived) over COMPLETED cash-like returns
+   * + Σ (totalAmount − amountSettled)             over open cash-refund CREDIT notes
+   *
+   * Kept apart from `availableStoreCredit` on purpose: store credit can be
+   * spent on the next invoice, this cannot — it has to arrive first. Recorded
+   * by `receiveSupplierRefund` and `receiveCreditNoteRefund`.
+   */
+  pendingSupplierRefunds: number;
+
   /** Virtual: totalUnpaidInvoices − availableStoreCredit (what you'd actually hand over). */
   readonly netPayable: number;
 
@@ -91,6 +103,7 @@ const supplierSchema = new Schema<ISupplier>(
     // See the interface docs above — cache fields, maintained by the balance service only.
     totalUnpaidInvoices: { type: Number, default: 0 }, // What WE owe the supplier
     availableStoreCredit: { type: Number, default: 0 }, // What the SUPPLIER owes us, as spendable credit
+    pendingSupplierRefunds: { type: Number, default: 0 }, // What the SUPPLIER owes us in CASH, not yet arrived
 
     status: {
       type: String,

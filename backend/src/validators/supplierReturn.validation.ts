@@ -24,6 +24,19 @@ export const supplierReturnItemSchema = z.object({
   reason: z.enum(SUPPLIER_RETURN_REASONS).default("defective"),
 });
 
+/**
+ * A line in an UPDATE payload. `_id` is required because several lines may
+ * legitimately share one `invoiceItemId` (different reasons / refund rates on
+ * the same invoice line), so the invoice item cannot identify which line is
+ * being edited. Create must not accept `_id` — the server mints it.
+ */
+export const updateSupplierReturnItemSchema = supplierReturnItemSchema.extend({
+  _id: objectIdSchema.min(1, {
+    message:
+      "Each item in an update must carry its own _id, so the right line is edited.",
+  }),
+});
+
 export const createSupplierReturnSchema = z.object({
   body: z.object({
     supplier: objectIdSchema.min(1, {
@@ -41,16 +54,22 @@ export const createSupplierReturnSchema = z.object({
       .number()
       .min(0, "Restocking fees cannot be negative")
       .default(0),
-    refundAmountReceived: z.coerce
-      .number()
-      .min(0, "Refund amount received cannot be negative")
-      .default(0),
+    //  refundAmountReceived: z.coerce
+    //   .number()
+    //   .min(0, "Refund amount received cannot be negative")
+    //   .default(0),
     refundMethod: z.enum(SUPPLIER_REFUND_METHODS),
     notes: z.string().trim().optional(),
 
-    items: z
-      .array(supplierReturnItemSchema)
-      .min(1, "A return must contain at least one item"),
+    items: z.preprocess(
+      (val) => {
+        if (typeof val === "string") return JSON.parse(val);
+        return val;
+      },
+      z
+        .array(supplierReturnItemSchema)
+        .min(1, "A return must contain at least one item"),
+    ),
   }),
 });
 
@@ -60,18 +79,22 @@ export const updateSupplierReturnDraftSchema = z.object({
   }),
   body: z
     .object({
-      supplier: objectIdSchema.optional(),
-      originalInvoice: objectIdSchema.optional(),
+      // NOTE: `supplier` and `originalInvoice` are deliberately NOT editable.
+      // A draft stays bound to the invoice it was raised against; re-pointing
+      // it would invalidate every quantity check already made against that
+      // invoice, and send the credit to a different supplier.
       returnShippingCost: z.number().min(0, "Cannot be negative").optional(),
       totalRestockingFees: z.number().min(0, "Cannot be negative").optional(),
       refundMethod: z.enum(SUPPLIER_REFUND_METHODS).optional(),
       notes: z.string().trim().optional(),
 
-      // If they edit the items, they must send the full, updated list
-      items: z
-        .array(supplierReturnItemSchema)
-        .min(1, "A return must contain at least one item")
-        .optional(),
+      // A PARTIAL list: send only the lines being changed, each identified by
+      // its own _id. Lines left out keep their stored values. See
+      // updateSupplierReturn.
+      items: z.preprocess((val) => {
+        if (typeof val === "string") return JSON.parse(val);
+        return val;
+      }, z.array(updateSupplierReturnItemSchema).min(1, "Send at least one item, or omit the field entirely").optional()),
     })
     .refine((data) => Object.keys(data).length > 0, {
       message: "You must provide at least one field to update",
@@ -82,6 +105,7 @@ export const updateReturnStatusSchema = z.object({
   params: z.object({
     id: objectIdSchema,
   }),
+  // Admin shouldn't be allowed to update the returnStatus to completed, because that should only be done inside the financialTransaction that settles the return.
   body: z.object({
     returnStatus: z.enum(SUPPLIER_RETURN_STATUSES),
     notes: z.string().optional(),

@@ -18,10 +18,12 @@ import StockLogs from "../models/stockLogsModel";
 import { getAll, getOne } from "../utils/controllerFactory";
 import { FinancialTransaction } from "../models/financialTransaction.model";
 import {
+  returnPendingRefundContribution,
   returnStoreCreditContribution,
   syncSupplierBalances,
 } from "../services/supplierBalance.service";
 import { updateProductsStock, UpdateStock } from "./product.controller";
+import { MAX_WRITE_OFF_LIMIT } from "../constants";
 
 export const getAllSupplierReturns = getAll(
   SupplierReturn,
@@ -45,6 +47,10 @@ export const getSupplierReturnById = getOne(SupplierReturn, {
 interface CreateSupplierReturnItemInput extends SupplierReturnItemInput {
   netLineRefund: number;
 }
+
+/** A return line as a plain object, whether it is a subdocument or already plain. */
+const toPlainItem = (item: any): Record<string, any> =>
+  typeof item?.toObject === "function" ? item.toObject() : { ...item };
 export const createSupplierReturn = catchAsync(
   async (req: Request, res: Response) => {
     const createdReturn = await runTransactionWithRetry(async (session) => {
@@ -52,7 +58,9 @@ export const createSupplierReturn = catchAsync(
         supplier,
         originalInvoice,
         returnShippingCost = 0,
-        // totalRestockingFees = 0,
+        // A fee on the whole return, separate from any per-line fee. See
+        // ISupplierReturn.totalRestockingFees.
+        totalRestockingFees = 0,
         refundMethod,
         notes,
         items,
@@ -129,7 +137,6 @@ export const createSupplierReturn = catchAsync(
       });
 
       let subTotalRefund = 0;
-      let calculatedTotalRestockingFees = 0; // NEW: Track this ourselves
       // Track accumulated quantities within THIS specific request
       // (prevents bypassing limits by sending the same item multiple times in the array)
       const currentRequestItemTally = new Map();
@@ -197,28 +204,28 @@ export const createSupplierReturn = catchAsync(
           );
         }
 
-        // Calculate Line Totals
+        // Calculate Line Totals. The per-line fee is deducted HERE and only
+        // here, so subTotalRefund is already net of it.
         const unitRefund = Number(itemCopy.unitRefundAmount) || 0;
         const fee = Number(itemCopy.lineRestockingFee) || 0;
-        calculatedTotalRestockingFees += fee;
 
         const netLine = Number(itemCopy.quantity) * unitRefund - fee;
         subTotalRefund += netLine;
-        itemCopy.netLineRefund = Number(formatNumberToFixed(netLine, 2));
+        itemCopy.netLineRefund = formatNumberToFixed(netLine, 2);
 
         return itemCopy;
       });
 
-      // 4. Calculate Grand Totals
+      // 4. Calculate Grand Totals. subTotalRefund is already net of the
+      //    per-line fees, so only the return-level charges come off here.
       const calculatedGrandTotal =
         subTotalRefund -
         Number(returnShippingCost) -
-        Number(calculatedTotalRestockingFees);
+        Number(totalRestockingFees);
 
       if (calculatedGrandTotal < 0) {
         throw new AppError(
-          `Grand total cannot be negative. The return shipping cost and restocking fees (
-$${(Number(returnShippingCost) + calculatedTotalRestockingFees).toFixed(2)}) exceed the subtotal value of the returned items ($${subTotalRefund.toFixed(2)}).`,
+          `Grand total cannot be negative. The return shipping cost and the return-level restocking fee ($${(Number(returnShippingCost) + Number(totalRestockingFees)).toFixed(2)}) exceed the value of the returned items after their own line fees ($${subTotalRefund.toFixed(2)}).`,
           400,
         );
       }
@@ -228,10 +235,7 @@ $${(Number(returnShippingCost) + calculatedTotalRestockingFees).toFixed(2)}) exc
         originalInvoice,
         subTotalRefund: formatNumberToFixed(subTotalRefund, 2),
         returnShippingCost: formatNumberToFixed(returnShippingCost, 2),
-        totalRestockingFees: formatNumberToFixed(
-          calculatedTotalRestockingFees,
-          2,
-        ),
+        totalRestockingFees: formatNumberToFixed(totalRestockingFees, 2),
         grandTotalRefund: formatNumberToFixed(calculatedGrandTotal, 2),
         refundAmountReceived: 0,
         refundMethod,
@@ -265,13 +269,10 @@ export const updateSupplierReturn = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     const updatedReturn = await runTransactionWithRetry(async (session) => {
       const { id } = req.params;
-      const {
-        returnShippingCost = 0,
-        // totalRestockingFees = 0, // REMOVED: We calculate this ourselves
-        refundMethod,
-        notes,
-        items, // The items the frontend wants to update
-      } = req.body;
+      // NOTE: this is a PATCH. Nothing is read with a default here, because a
+      // field the admin did not send must keep its stored value rather than be
+      // reset to 0 or wiped.
+      const { refundMethod, notes, items } = req.body;
 
       const supplierReturn = await SupplierReturn.findById(id).session(session);
 
@@ -287,19 +288,77 @@ export const updateSupplierReturn = catchAsync(
         );
       }
 
-      // ENFORCE BUSINESS RULE: No adding new items allowed in this endpoint.
-      // Every item sent must already exist in the current draft.
-      const existingDraftItemIds = supplierReturn.items.map((i) =>
-        i.invoiceItemId.toString(),
+      // Keep whatever was not sent.
+      const returnShippingCost =
+        req.body.returnShippingCost ?? supplierReturn.returnShippingCost ?? 0;
+      const totalRestockingFees =
+        req.body.totalRestockingFees ?? supplierReturn.totalRestockingFees ?? 0;
+
+      // ENFORCE BUSINESS RULE: no adding or removing lines here. Every line
+      // sent must already be on the draft, identified by ITS OWN `_id`.
+      //
+      // Keying on `_id` rather than `invoiceItemId` is deliberate: several
+      // lines may reference the same invoice item on purpose (5 units returned
+      // as defective at full refund, 2 as excess stock at a lower rate), so
+      // the invoice item does not identify a line. Keying on it would apply
+      // one edit to every line sharing that invoice item, and collapse two
+      // sent lines into one.
+      const incomingItems: any[] = Array.isArray(items) ? items : [];
+      const storedLineIds = new Set(
+        supplierReturn.items.map((i) => String(i._id)),
       );
-      for (const item of items) {
-        if (!existingDraftItemIds.includes(item.invoiceItemId.toString())) {
+
+      const incomingByLineId = new Map<string, any>();
+      for (const item of incomingItems) {
+        const lineId = String(item._id);
+
+        if (!storedLineIds.has(lineId)) {
           throw new AppError(
-            `Cannot add new item (Invoice Item ID: ${item.invoiceItemId}) to this draft. You can only update existing items.`,
+            `Line ${lineId} is not on this draft. You can only update lines that already exist on it.`,
             400,
           );
         }
+        if (incomingByLineId.has(lineId)) {
+          throw new AppError(
+            `Line ${lineId} appears more than once in this request. Send each line at most once.`,
+            400,
+          );
+        }
+        incomingByLineId.set(lineId, item);
       }
+
+      // MERGE, do not replace. The admin may send 2 of the 5 lines on the
+      // draft; the other 3 must survive. Assigning the payload straight to
+      // `items` would delete them, and sending no items at all would wipe the
+      // lot.
+      //
+      // Merging before the checks below also matters for correctness: the
+      // kept lines consume invoice and shelf quantity too, and the
+      // "other drafts" query deliberately excludes this draft, so validating
+      // only the payload would under-count what is already reserved here.
+      const mergedItems = supplierReturn.items.map((existing) => {
+        const incoming = incomingByLineId.get(String(existing._id));
+        // ISupplierReturnItem is not typed as a subdocument, so toObject() is
+        // not on the type even though it is there at runtime. This also keeps
+        // working if the items ever arrive from .lean().
+        const stored = toPlainItem(existing);
+        if (!incoming) return stored;
+
+        // A line stays bound to the invoice item it was raised against;
+        // re-pointing it would invalidate the quantity checks already made.
+        if (String(incoming.invoiceItemId) !== String(existing.invoiceItemId)) {
+          throw new AppError(
+            `Line ${String(existing._id)} cannot be moved to a different invoice item. Delete the draft and raise a new return instead.`,
+            400,
+          );
+        }
+
+        // A sent line is complete (the validator requires quantity,
+        // unitRefundAmount and so on), so it replaces the stored one; the
+        // spread keeps any field the schema has but the payload omits, and
+        // preserves the line`s own _id.
+        return { ...stored, ...incoming, _id: existing._id };
+      });
 
       const supplierInvoice = await SupplierInvoice.findById(
         supplierReturn.originalInvoice,
@@ -308,9 +367,10 @@ export const updateSupplierReturn = catchAsync(
       if (!supplierInvoice)
         throw new AppError("Original invoice not found", 404);
 
-      // 1. Fetch all unique products
+      // 1. Fetch all unique products across the MERGED line-up, so the limit
+      //    checks below see the kept lines as well as the edited ones.
       const uniqueProductIds = [
-        ...new Set(items.map((item: any) => item.product.toString())),
+        ...new Set(mergedItems.map((item: any) => item.product.toString())),
       ] as string[];
 
       const products = await Product.find({
@@ -354,14 +414,13 @@ export const updateSupplierReturn = catchAsync(
       });
 
       let subTotalRefund = 0;
-      let calculatedTotalRestockingFees = 0; // NEW: Track this ourselves
 
       // Intra-request tally to prevent duplicate item bypassing
       const currentRequestItemTally = new Map();
       const currentRequestProductTally = new Map();
 
-      // 3. Process items and recalculate limits
-      const finalItems = items.map((item: any) => {
+      // 3. Process the merged line-up and recalculate limits
+      const finalItems = mergedItems.map((item: any) => {
         const itemCopy = { ...item } as CreateSupplierReturnItemInput;
         const prodIdStr = itemCopy.product.toString();
         const invoiceItemIdStr = itemCopy.invoiceItemId.toString();
@@ -422,28 +481,29 @@ export const updateSupplierReturn = catchAsync(
           );
         }
 
+        // The per-line fee is deducted HERE and only here, so subTotalRefund
+        // is already net of it.
         const unitRefund = Number(itemCopy.unitRefundAmount) || 0;
         const fee = Number(itemCopy.lineRestockingFee) || 0;
 
-        calculatedTotalRestockingFees += fee; // Accumulate fee
         const netLine = Number(itemCopy.quantity) * unitRefund - fee;
 
         subTotalRefund += netLine;
-        itemCopy.netLineRefund = Number(formatNumberToFixed(netLine, 2));
+        itemCopy.netLineRefund = formatNumberToFixed(netLine, 2);
 
         return itemCopy;
       });
 
-      // 4. Update the document
+      // 4. Update the document. subTotalRefund is already net of the per-line
+      //    fees, so only the return-level charges come off here.
       const calculatedGrandTotal =
         subTotalRefund -
         Number(returnShippingCost) -
-        calculatedTotalRestockingFees;
+        Number(totalRestockingFees);
 
       if (calculatedGrandTotal < 0) {
         throw new AppError(
-          `Grand total cannot be negative. The return shipping cost and restocking fees (
-$${(Number(returnShippingCost) + calculatedTotalRestockingFees).toFixed(2)}) exceed the subtotal value of the returned items ($${subTotalRefund.toFixed(2)}).`,
+          `Grand total cannot be negative. The return shipping cost and the return-level restocking fee ($${(Number(returnShippingCost) + Number(totalRestockingFees)).toFixed(2)}) exceed the value of the returned items after their own line fees ($${subTotalRefund.toFixed(2)}).`,
           400,
         );
       }
@@ -452,11 +512,12 @@ $${(Number(returnShippingCost) + calculatedTotalRestockingFees).toFixed(2)}) exc
       supplierReturn.subTotalRefund = Number(
         formatNumberToFixed(subTotalRefund, 2),
       );
+
       supplierReturn.returnShippingCost = Number(
         formatNumberToFixed(returnShippingCost, 2),
       );
       supplierReturn.totalRestockingFees = Number(
-        formatNumberToFixed(calculatedTotalRestockingFees, 2),
+        formatNumberToFixed(totalRestockingFees, 2),
       );
       supplierReturn.grandTotalRefund = Number(
         formatNumberToFixed(calculatedGrandTotal, 2),
@@ -504,6 +565,7 @@ export const updateReturnStatus = catchAsync(
           400,
         );
       }
+      //! What happens if the admin marked the supplierReturn as complete by mistake?, now the admin can't unmark it as complete.
 
       if (
         supplierReturn.returnStatus === "completed" &&
@@ -515,6 +577,17 @@ export const updateReturnStatus = catchAsync(
         );
       }
 
+      if (
+        returnStatus === "completed" &&
+        supplierReturn.refundMethod !== "supplier_credit"
+      )
+        throw new AppError(
+          `Supplier return wit the refund method of "supplier_credit" are the only tickets that can be marked as complete`,
+          400,
+        );
+
+      //! What if the admin made a mistake and wants to return the status back to "draft"
+      //! I think we can just cancel it and then create a new supplierReturn?
       if (returnStatus === "draft" && supplierReturn.returnStatus !== "draft") {
         throw new AppError(
           "Cannot revert a processed return back to draft status.",
@@ -533,7 +606,9 @@ export const updateReturnStatus = catchAsync(
         activeExternalStatuses.includes(returnStatus) &&
         supplierReturn.returnStatus === "draft"
       ) {
-        const productIds = supplierReturn.items.map((item) => item.product);
+        const productIds = [
+          ...new Set(supplierReturn.items.map((item) => item.product)),
+        ];
         const products = await Product.find({
           _id: { $in: productIds },
         }).session(session);
@@ -570,13 +645,14 @@ export const updateReturnStatus = catchAsync(
             (shippedSoFar.get(productKey) || 0) + item.quantity,
           );
 
-          // CRITICAL FIX: WAC DOES NOT CHANGE when inventory leaves!
+          // IMPORTANT: WAC DOES NOT CHANGE when inventory leaves!
+          // Here we are returning the product with the current weighted average cost of the product, the product we are returning might have had a different WAC than the current one is that correct?
           const currentWac = product.weightedAverageCost;
           const returnedValueAtCost = item.quantity * currentWac;
 
           stockLogs.push({
             product: product._id,
-            unitCost: formatNumberToFixed(item.unitRefundAmount, 4), // What supplier is paying us
+            unitCost: formatNumberToFixed(item.unitRefundAmount, 2), // What supplier is paying us
             previousStock: stockBefore,
             currentStock: newStockQuantity,
             previousWac: currentWac,
@@ -691,9 +767,12 @@ export const updateReturnStatus = catchAsync(
         returnStatus === "completed" &&
         supplierReturn.returnStatus !== "completed";
 
-      // Snapshot what this return currently contributes to the supplier's store
-      // credit, BEFORE the status changes (see supplierBalance.service).
+      // Snapshot what this return currently contributes to the supplier,
+      // BEFORE the status changes (see supplierBalance.service). A
+      // supplier_credit return becomes spendable credit on completion; a
+      // cash-like one becomes money we are waiting on.
       const creditBefore = returnStoreCreditContribution(supplierReturn);
+      const pendingBefore = returnPendingRefundContribution(supplierReturn);
 
       // 4. Update core document fields
       if (returnStatus) supplierReturn.returnStatus = returnStatus;
@@ -725,6 +804,8 @@ export const updateReturnStatus = catchAsync(
         {
           storeCredit:
             returnStoreCreditContribution(supplierReturn) - creditBefore,
+          pendingRefunds:
+            returnPendingRefundContribution(supplierReturn) - pendingBefore,
         },
         session,
       );
@@ -738,6 +819,121 @@ export const updateReturnStatus = catchAsync(
     });
   },
 );
+
+export const deleteSupplierReturn = catchAsync(
+  async (req: Request, res: Response, next: NextFunction) => {
+    const { id } = req.params;
+
+    const supplierReturn = await SupplierReturn.findById(id);
+
+    if (!supplierReturn) {
+      throw new AppError("Supplier return not found", 404);
+    }
+
+    // BUSINESS LOGIC: Only drafts can be deleted
+    if (supplierReturn.returnStatus !== "draft") {
+      throw new AppError(
+        `Cannot delete a return with status '${supplierReturn.returnStatus}'. You must cancel it instead to reverse the inventory changes.`,
+        400,
+      );
+    }
+
+    await supplierReturn.deleteOne();
+
+    return res.status(200).json({
+      message: "Supplier return deleted successfully",
+      data: null,
+    });
+  },
+);
+
+export const writeOffSupplierReturnBalance = catchAsync(
+  async (req: Request, res: Response, next: NextFunction) => {
+    const updatedReturn = await runTransactionWithRetry(async (session) => {
+      const { id } = req.params;
+      const { notes }: WriteOffSupplierReturnInput = req.body;
+      const user = req.user;
+
+      if (!user) throw new AppError("Unauthorized", 401);
+
+      const supplierReturn = await SupplierReturn.findById(id).session(session);
+      if (!supplierReturn) throw new AppError("Supplier return not found", 404);
+
+      // Cash we were waiting on, before writing the shortfall off.
+      const pendingBefore = returnPendingRefundContribution(supplierReturn);
+
+      // Write-offs close a CASH refund that came up a few cents short. A
+      // supplier_credit return has no pending cash to write off; its
+      // unspent credit simply stays available.
+      if (supplierReturn.refundMethod === "supplier_credit") {
+        throw new AppError(
+          "Store-credit returns have no cash refund to write off. Unspent credit remains available on the supplier.",
+          400,
+        );
+      }
+
+      // 1. Calculate the exact discrepancy
+      const remainingBalance =
+        supplierReturn.grandTotalRefund -
+        (supplierReturn.refundAmountReceived || 0);
+
+      if (remainingBalance <= 0) {
+        throw new AppError("This return is already fully refunded.", 400);
+      }
+
+      // 🚨 THE WRITE-OFF LIMIT 🚨 Shared with the invoice write-off, in
+      // src/constants.ts, so the two cannot drift apart.
+      if (remainingBalance > MAX_WRITE_OFF_LIMIT) {
+        throw new AppError(
+          `Balance (${remainingBalance}) exceeds the maximum allowed write-off limit (${MAX_WRITE_OFF_LIMIT}).`,
+          400,
+        );
+      }
+
+      // 3. Log the missing pennies to the Financial Ledger as an expense/loss
+      await FinancialTransaction.create(
+        [
+          {
+            transactionType: "expense", // We are taking a tiny loss to close the books
+            amount: remainingBalance,
+            paymentMethod: "write_off", // Special method for accountants
+            referenceType: MODEL_NAMES.SUPPLIER_RETURN,
+            referenceId: supplierReturn._id,
+            description: `Small balance write-off applied to close Return ${supplierReturn.returnNumber}. ${notes || ""}`,
+            recordedBy: user._id,
+          },
+        ],
+        { session },
+      );
+
+      // 4. Force the document to complete
+      // We add the written-off amount to the received amount so the math perfectly
+      // balances. The model hook then derives refundStatus = "received".
+      supplierReturn.refundAmountReceived += remainingBalance;
+
+      await supplierReturn.save({ session });
+
+      // The written-off pennies stop being a receivable. AP and store credit
+      // are untouched: a cash-like return never involved either.
+      await syncSupplierBalances(
+        supplierReturn.supplier,
+        {
+          pendingRefunds:
+            returnPendingRefundContribution(supplierReturn) - pendingBefore,
+        },
+        session,
+      );
+
+      return supplierReturn;
+    });
+
+    return res.status(200).json({
+      message: "Small balance successfully written off and return closed.",
+      data: updatedReturn,
+    });
+  },
+);
+
 // export const updateReturnStatus = catchAsync(
 //   async (req: Request, res: Response, next: NextFunction) => {
 //     await runTransactionWithRetry(async (session) => {
@@ -938,108 +1134,3 @@ export const updateReturnStatus = catchAsync(
 //     });
 //   },
 // );
-
-export const deleteSupplierReturn = catchAsync(
-  async (req: Request, res: Response, next: NextFunction) => {
-    const { id } = req.params;
-
-    const supplierReturn = await SupplierReturn.findById(id);
-
-    if (!supplierReturn) {
-      throw new AppError("Supplier return not found", 404);
-    }
-
-    // BUSINESS LOGIC: Only drafts can be deleted
-    if (supplierReturn.returnStatus !== "draft") {
-      throw new AppError(
-        `Cannot delete a return with status '${supplierReturn.returnStatus}'. You must cancel it instead to reverse the inventory changes.`,
-        400,
-      );
-    }
-
-    await supplierReturn.deleteOne();
-
-    return res.status(200).json({
-      message: "Supplier return deleted successfully",
-      data: null,
-    });
-  },
-);
-
-export const writeOffSupplierReturnBalance = catchAsync(
-  async (req: Request, res: Response, next: NextFunction) => {
-    const updatedReturn = await runTransactionWithRetry(async (session) => {
-      const { id } = req.params;
-      const { notes }: WriteOffSupplierReturnInput = req.body;
-      const user = req.user;
-
-      if (!user) throw new AppError("Unauthorized", 401);
-
-      const supplierReturn = await SupplierReturn.findById(id).session(session);
-      if (!supplierReturn) throw new AppError("Supplier return not found", 404);
-
-      // Write-offs close a CASH refund that came up a few cents short. A
-      // supplier_credit return has no pending cash to write off; its
-      // unspent credit simply stays available.
-      if (supplierReturn.refundMethod === "supplier_credit") {
-        throw new AppError(
-          "Store-credit returns have no cash refund to write off. Unspent credit remains available on the supplier.",
-          400,
-        );
-      }
-
-      // 1. Calculate the exact discrepancy
-      const remainingBalance =
-        supplierReturn.grandTotalRefund -
-        (supplierReturn.refundAmountReceived || 0);
-
-      if (remainingBalance <= 0) {
-        throw new AppError("This return is already fully refunded.", 400);
-      }
-
-      // 2. 🚨 THE WRITE-OFF LIMIT 🚨
-      // Prevent employees from writing off large missing payments.
-      // E.g., Maximum allowed write-off is 1 dollar (or whatever local currency unit).
-      const MAX_WRITE_OFF_LIMIT = 1.0;
-
-      if (remainingBalance > MAX_WRITE_OFF_LIMIT) {
-        throw new AppError(
-          `Balance (${remainingBalance}) exceeds the maximum allowed write-off limit (${MAX_WRITE_OFF_LIMIT}).`,
-          400,
-        );
-      }
-
-      // 3. Log the missing pennies to the Financial Ledger as an expense/loss
-      await FinancialTransaction.create(
-        [
-          {
-            transactionType: "expense", // We are taking a tiny loss to close the books
-            amount: remainingBalance,
-            paymentMethod: "write_off", // Special method for accountants
-            referenceType: MODEL_NAMES.SUPPLIER_RETURN,
-            referenceId: supplierReturn._id,
-            description: `Small balance write-off applied to close Return ${supplierReturn.returnNumber}. ${notes || ""}`,
-            recordedBy: user._id,
-          },
-        ],
-        { session },
-      );
-
-      // 4. Force the document to complete
-      // We add the written-off amount to the received amount so the math perfectly
-      // balances. The model hook then derives refundStatus = "received".
-      supplierReturn.refundAmountReceived += remainingBalance;
-
-      await supplierReturn.save({ session });
-
-      // No supplier balance change: cash-like returns never touch
-      // totalUnpaidInvoices or availableStoreCredit.
-      return supplierReturn;
-    });
-
-    return res.status(200).json({
-      message: "Small balance successfully written off and return closed.",
-      data: updatedReturn,
-    });
-  },
-);

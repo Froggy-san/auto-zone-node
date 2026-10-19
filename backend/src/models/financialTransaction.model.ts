@@ -94,6 +94,19 @@ export interface IFinancialTransaction extends Document {
   // value was DRAWN FROM. referenceId is what it was spent ON.
   appliedCreditDocumentType?: CreditDocumentType;
   appliedCreditDocumentId?: mongoose.Types.ObjectId;
+  /**
+   * REVERSAL LINK. The ledger is append-only: a mistake is never deleted or
+   * edited, it is cancelled by a mirror row.
+   *
+   *  - on the mirror row: `reversalOf` points at the row being cancelled.
+   *  - on the original:   `reversedByTransaction` points at the mirror row,
+   *    which is also what stops it being reversed twice.
+   *
+   * See `reverseFinancialTransaction`.
+   */
+  reversalOf?: mongoose.Types.ObjectId;
+  reversedByTransaction?: mongoose.Types.ObjectId;
+
   description: string;
   transactionDate: Date; // I can't think of a use case for this property, the createdAt timestamp is enough to know when the transaction was recorded. But it's here in case we need it for some reason.
   notes: string;
@@ -145,6 +158,16 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
       required: function (this: IFinancialTransaction) {
         return this.paymentMethod === "supplier_credit";
       },
+    },
+
+    // Reversal links — see IFinancialTransaction.reversalOf.
+    reversalOf: {
+      type: Schema.Types.ObjectId,
+      ref: MODEL_NAMES.FINANCIAL_TRANSACTION,
+    },
+    reversedByTransaction: {
+      type: Schema.Types.ObjectId,
+      ref: MODEL_NAMES.FINANCIAL_TRANSACTION,
     },
 
     description: { type: String },

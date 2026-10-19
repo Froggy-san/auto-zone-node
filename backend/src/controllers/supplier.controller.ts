@@ -42,11 +42,16 @@ const describeDrift = (before: SupplierBalances, after: SupplierBalances) => ({
     after.availableStoreCredit - before.availableStoreCredit,
     2,
   ),
+  pendingSupplierRefunds: formatNumberToFixed(
+    after.pendingSupplierRefunds - before.pendingSupplierRefunds,
+    2,
+  ),
 });
 
 const hasDrift = (drift: SupplierBalances) =>
   Math.abs(drift.totalUnpaidInvoices) >= 0.01 ||
-  Math.abs(drift.availableStoreCredit) >= 0.01;
+  Math.abs(drift.availableStoreCredit) >= 0.01 ||
+  Math.abs(drift.pendingSupplierRefunds) >= 0.01;
 
 /** POST /suppliers/:id/reconcile */
 export const reconcileSupplierBalances = catchAsync(

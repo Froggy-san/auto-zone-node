@@ -12,8 +12,7 @@ import {
   updateSupplierInvoice,
   updateSupplierItem,
 } from "../controllers/supplierInvoice.controller";
-import { receiveCreditNoteRefund } from "../controllers/financialTransaction.controller";
-import { receiveCreditNoteRefundSchema } from "../validators/financialTransaction.validator";
+
 import { validate } from "../middleware/validateMiddleware";
 import {
   addBoughtItemSchema,
@@ -59,15 +58,9 @@ router.patch(
   shortCloseSupplierItem,
 );
 
-// Record cash the supplier paid back against a credit note raised from an
-// invoice. Lives on this router because debit/credit notes always belong to an
-// invoice and financialTransaction.routes.ts is not mounted yet; move it there
-// once it is.
-router.patch(
-  "/notes/:noteId/receive-refund",
-  validate(receiveCreditNoteRefundSchema),
-  receiveCreditNoteRefund,
-);
+// NOTE: everything that moves money now lives on the financialTransaction
+// router (/api/v1/financialTransactions), including the debit/credit note
+// endpoints that were temporarily hosted here.
 // ==========================================
 // 🧾 Root Supplier Invoice Routes
 // ==========================================

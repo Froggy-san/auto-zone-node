@@ -72,12 +72,14 @@ type ObjectIdLike = Types.ObjectId | string;
 export interface SupplierBalances {
   totalUnpaidInvoices: number;
   availableStoreCredit: number;
+  pendingSupplierRefunds: number;
 }
 
 /** A change to apply to the cached balances. Omitted fields mean "no change". */
 export interface SupplierBalanceDelta {
   unpaidInvoices?: number;
   storeCredit?: number;
+  pendingRefunds?: number;
 }
 
 // ============================================================================
@@ -161,14 +163,47 @@ export const noteContribution = (note: {
     : 0;
 
   if (note.type === "debit") {
-    return { unpaidInvoices: remaining, storeCredit: 0 };
+    // Money the garage owes. refundMethod is cleared on debit notes by the
+    // model hook, and is not consulted here either way.
+    return { unpaidInvoices: remaining, storeCredit: 0, pendingRefunds: 0 };
   }
 
-  //! Here we are deliberately ignoring a credit note that is being refunded in cash. It is not spendable credit, so it contributes nothing to the store credit balance.
-  //! The reason why we are comparing the "supplier_credit" doesn't matter because if the note is the type of "debit" it would be returned above, and given that we know for a fact that the note is of the type "credit", and if the refundMethod isn't set to "supplier_credit" meaning it's "cash", "bank" or "null" if it is null then
+  // A credit note the supplier is paying back in CASH is not spendable credit:
+  // counting it would claim credit that cannot be spent. It goes to
+  // pendingRefunds instead, and is closed by receiveCreditNoteRefund.
+  //
+  // Reaching here means the note is a credit note (debit returned above). The
+  // `|| "supplier_credit"` fallback is only for values that skip Mongoose
+  // defaults: documents written before the field existed, and raw results from
+  // .lean()/.aggregate(). A hydrated document always has it set.
   const isSpendable =
     (note.refundMethod || "supplier_credit") === "supplier_credit";
-  return { unpaidInvoices: 0, storeCredit: isSpendable ? remaining : 0 };
+  //! Clarification:  If the refundMethod on a credit note isn't set to "supplier_credit" then it has to be a cash refundeMethod such as (cash, bank_note, etc), that is why we are doing the isSpendable check, if it is spendable that means there is credit score that can be spent, but if it isn't that mean it's cash hints why we are marking the remaining here as pendingRefund meaning that the supplier will pay the credit score with cash instead.
+  return {
+    unpaidInvoices: 0,
+    storeCredit: isSpendable ? remaining : 0,
+    pendingRefunds: isSpendable ? 0 : remaining,
+  };
+};
+
+/**
+ * Cash a single supplier return is still waiting on.
+ *
+ * Mirrors `returnStoreCreditContribution`: only a COMPLETED return counts (the
+ * supplier has accepted it), and only a cash-like one, since a store-credit
+ * return is tracked by `creditApplied` rather than by money arriving.
+ */
+export const returnPendingRefundContribution = (ret: {
+  refundMethod: string;
+  returnStatus: string;
+  grandTotalRefund: number;
+  refundAmountReceived?: number;
+}): number => {
+  if (ret.refundMethod === "supplier_credit") return 0;
+  if (ret.returnStatus !== "completed") return 0;
+  return round2(
+    Math.max(0, (ret.grandTotalRefund || 0) - (ret.refundAmountReceived || 0)),
+  );
 };
 
 // ============================================================================
@@ -202,68 +237,107 @@ export const computeSupplierBalances = async (
   const id = toObjectId(supplierId);
   const s = session ?? null;
 
-  const [invoiceAgg, returnAgg, noteAgg] = await Promise.all([
-    SupplierInvoice.aggregate<{ total: number }>([
-      {
-        $match: {
-          supplierId: id,
-          status: "approved",
-          // "paid"/"overpaid" mean amountPaid >= grandTotal, which
-          // determinePaymentStatus is the only writer of, so those invoices
-          // owe nothing and are skipped.
-          paymentStatus: { $nin: ["paid", "overpaid"] },
+  const [invoiceAgg, returnAgg, noteAgg, pendingReturnAgg, pendingNoteAgg] =
+    await Promise.all([
+      SupplierInvoice.aggregate<{ total: number }>([
+        {
+          $match: {
+            supplierId: id,
+            status: "approved",
+            // "paid"/"overpaid" mean amountPaid >= grandTotal, which
+            // determinePaymentStatus is the only writer of, so those invoices
+            // owe nothing and are skipped.
+            paymentStatus: { $nin: ["paid", "overpaid"] },
+          },
         },
-      },
-      {
-        $group: {
-          _id: null,
-          total: sumPositiveDifference("$grandTotal", "$amountPaid"),
+        {
+          $group: {
+            _id: null,
+            total: sumPositiveDifference("$grandTotal", "$amountPaid"),
+          },
         },
-      },
-    ]).session(s),
+      ]).session(s),
 
-    SupplierReturn.aggregate<{ total: number }>([
-      {
-        $match: {
-          supplier: id,
-          refundMethod: "supplier_credit",
-          returnStatus: "completed",
-          // Same idea: a fully applied return has no credit left.
-          creditStatus: { $in: ["unapplied", "partially_applied"] },
+      SupplierReturn.aggregate<{ total: number }>([
+        {
+          $match: {
+            supplier: id,
+            refundMethod: "supplier_credit",
+            returnStatus: "completed",
+            // Same idea: a fully applied return has no credit left.
+            creditStatus: { $in: ["unapplied", "partially_applied"] },
+          },
         },
-      },
-      {
-        $group: {
-          _id: null,
-          total: sumPositiveDifference("$grandTotalRefund", "$creditApplied"),
+        {
+          $group: {
+            _id: null,
+            total: sumPositiveDifference("$grandTotalRefund", "$creditApplied"),
+          },
         },
-      },
-    ]).session(s),
+      ]).session(s),
 
-    DebitCreditNote.aggregate<{ _id: "debit" | "credit"; total: number }>([
-      {
-        $match: {
-          supplier: id,
-          status: { $in: ["open", "partially_settled"] },
-          // Mirrors noteContribution: a credit note the supplier is paying
-          // back in cash is not spendable credit, so it is excluded. Debit
-          // notes have no refundMethod, hence the null branch.
-          $or: [
-            { type: "debit" },
-            { refundMethod: "supplier_credit" },
-            { refundMethod: { $exists: false } },
-            { refundMethod: null },
-          ],
+      DebitCreditNote.aggregate<{ _id: "debit" | "credit"; total: number }>([
+        {
+          $match: {
+            supplier: id,
+            status: { $in: ["open", "partially_settled"] },
+            // Mirrors noteContribution: a credit note the supplier is paying
+            // back in cash is not spendable credit, so it is excluded. Debit
+            // notes have no refundMethod, hence the null branch.
+            $or: [
+              { type: "debit" },
+              { refundMethod: "supplier_credit" },
+              { refundMethod: { $exists: false } },
+              { refundMethod: null },
+            ],
+          },
         },
-      },
-      {
-        $group: {
-          _id: "$type",
-          total: sumPositiveDifference("$totalAmount", "$amountSettled"),
+        {
+          $group: {
+            _id: "$type",
+            total: sumPositiveDifference("$totalAmount", "$amountSettled"),
+          },
         },
-      },
-    ]).session(s),
-  ]);
+      ]).session(s),
+
+      // Cash still owed to us: completed cash-like returns, plus credit notes
+      // the supplier is paying back rather than letting us spend.
+      SupplierReturn.aggregate<{ total: number }>([
+        {
+          $match: {
+            supplier: id,
+            refundMethod: { $ne: "supplier_credit" },
+            returnStatus: "completed",
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            total: sumPositiveDifference(
+              "$grandTotalRefund",
+              "$refundAmountReceived",
+            ),
+          },
+        },
+      ]).session(s),
+
+      DebitCreditNote.aggregate<{ total: number }>([
+        {
+          $match: {
+            supplier: id,
+            type: "credit",
+            status: { $in: ["open", "partially_settled"] },
+            refundMethod: { $nin: ["supplier_credit", null] },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            total: sumPositiveDifference("$totalAmount", "$amountSettled"),
+          },
+        },
+      ]).session(s),
+    ]);
 
   const openDebitNotes = noteAgg.find((n) => n._id === "debit")?.total ?? 0;
   const openCreditNotes = noteAgg.find((n) => n._id === "credit")?.total ?? 0;
@@ -271,6 +345,9 @@ export const computeSupplierBalances = async (
   return {
     totalUnpaidInvoices: round2((invoiceAgg[0]?.total ?? 0) + openDebitNotes),
     availableStoreCredit: round2((returnAgg[0]?.total ?? 0) + openCreditNotes),
+    pendingSupplierRefunds: round2(
+      (pendingReturnAgg[0]?.total ?? 0) + (pendingNoteAgg[0]?.total ?? 0),
+    ),
   };
 };
 
@@ -280,12 +357,13 @@ export const readCachedSupplierBalances = async (
   session?: ClientSession,
 ): Promise<SupplierBalances | null> => {
   const supplier = await Supplier.findById(supplierId)
-    .select("totalUnpaidInvoices availableStoreCredit")
+    .select("totalUnpaidInvoices availableStoreCredit pendingSupplierRefunds")
     .session(session ?? null);
   if (!supplier) return null;
   return {
     totalUnpaidInvoices: round2(supplier.totalUnpaidInvoices),
     availableStoreCredit: round2(supplier.availableStoreCredit),
+    pendingSupplierRefunds: round2(supplier.pendingSupplierRefunds),
   };
 };
 
@@ -344,8 +422,10 @@ export const applySupplierBalanceDelta = async (
   const inc: Record<string, number> = {};
   const unpaid = round2(delta.unpaidInvoices ?? 0);
   const credit = round2(delta.storeCredit ?? 0);
+  const pending = round2(delta.pendingRefunds ?? 0);
   if (Math.abs(unpaid) >= EPSILON) inc.totalUnpaidInvoices = unpaid;
   if (Math.abs(credit) >= EPSILON) inc.availableStoreCredit = credit;
+  if (Math.abs(pending) >= EPSILON) inc.pendingSupplierRefunds = pending;
   if (Object.keys(inc).length === 0) return;
 
   const result = await Supplier.updateOne(

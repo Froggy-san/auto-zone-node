@@ -26,7 +26,7 @@ import supplierInvoicesRouter from "./routes/supplierInvoice.routes";
 import supplierRouter from "./routes/supplier.routes";
 import supplierReturnRouter from "./routes/supplierReturn.routes";
 import stockAdjustmentRouter from "./routes/stockAdjustment.routes";
-import financialTransactionRouter from "./routes/fin";
+import financialTransactionRouter from "./routes/financialTransaction.routes";
 import qs from "qs";
 const app = express();
 // Override Express default query parser with explicit, powerful native 'qs' parsing
@@ -93,6 +93,10 @@ app.use("/api/v1/serviceFees", serviceFeesRouter);
 app.use("/api/v1/serviceStatuses", serviceStatusesRouter);
 app.use("/api/v1/services", serviceRouter);
 app.use("/api/v1/supplierInvoices", supplierInvoicesRouter);
+app.use("/api/v1/suppliers", supplierRouter);
+app.use("/api/v1/supplierReturns", supplierReturnRouter);
+app.use("/api/v1/stockAdjustments", stockAdjustmentRouter);
+app.use("/api/v1/financialTransactions", financialTransactionRouter);
 // 2) HEALTH CHECK ROUTE
 app.get("/health", (req: Request, res: Response) => {
   res.status(200).json({

@@ -73,9 +73,10 @@ export interface IDebitCreditNote extends Document {
    *    (you cannot spend money that has not arrived) and is recorded by
    *    `receiveCreditNoteRefund` when it does.
    *
-   * Ignored on debit notes, which are money the garage owes.
+   * Cleared on debit notes, which are money the garage owes: there is nothing
+   * for the supplier to make good, so the field would be meaningless.
    */
-  refundMethod: SupplierRefundMethod;
+  refundMethod?: SupplierRefundMethod;
 
   status: NoteSettlementStatus;
 
@@ -175,6 +176,13 @@ debitCreditNoteSchema.virtual("remainingAmount").get(function (
 debitCreditNoteSchema.pre("validate", async function () {
   // We removed 'next' entirely. Because this is an async function,
   // Mongoose automatically handles the promise resolution and error catching.
+
+  // 0. refundMethod only means something on a credit note (how the supplier
+  //    makes the value good). On a debit note the garage owes the money, so
+  //    the default is wiped rather than left to be misread later.
+  if (this.type === "debit") {
+    this.refundMethod = undefined;
+  }
 
   // 1. Settlement status is derived, never set by hand.
   //    `refunded_in_cash` is terminal and set explicitly, so leave it alone.
