@@ -21,6 +21,7 @@ import {
   AdjustSupplierItemCostInput,
   CreateSupplierInvoiceInput,
   ShortCloseSupplierItemInput,
+  ReopenShortClosedItemInput,
   UpdateSupplierInvoiceInput,
   UpdateSupplierInvoiceItemInput,
 } from "../validators/supplierInvoice.validator";
@@ -408,6 +409,9 @@ export const createSupplierInvoice = catchAsync(
     }
   },
 );
+
+//! IMPORTANT: In the fornt-end we won't enable the user to update the received quantity of a product regartless if the change is in the postitve or the negative, the only thing they will be able to update using this controller will be everything about the item with the exception of (receivedQuantity), everything will be editable,
+//! But inside the contrller we do allow the admin to update every aspect of each item inside the invoice in same request, but i think it will be confsuing for the user if kept that way, thus you have the choice to enable updating of the item's property by changing the front-end.
 export const updateSupplierInvoice = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     const body: UpdateSupplierInvoiceInput = req.body;
@@ -436,6 +440,7 @@ export const updateSupplierInvoice = catchAsync(
         }
 
         //! This might cause some problems i think if the payment status is partially-paid or paid. but we are updating the received quantity or the list price this code would block it.
+        //! Answered by me:  i think the block wroks as intended, because in order for the invoice to be paid/partially-paid, that means that the invoice is on approved stage, and in order for us to cancel the invoice we would need to get a refund, which i am not sure but i think the cancelation of an invoice is handled by the return controller, you have to make sure though.
         // Lock 1: Financial Lock
         if (supplierInvoice.paymentStatus !== "unpaid") {
           throw new AppError(
@@ -445,12 +450,13 @@ export const updateSupplierInvoice = catchAsync(
         }
 
         // Snapshot what this invoice owes BEFORE any change (see supplierBalance.service).
+        //50
         const unpaidBefore = invoiceUnpaidContribution(supplierInvoice);
 
         const currentStatus = supplierInvoice.status;
         const targetStatus = body.status || supplierInvoice.status;
 
-        // FIX: Removed 'draft' from here. Drafts should be freely editable.
+        // Drafts should be freely editable.
         const lockedStatuses = ["canceled", "returned"];
         const isAlreadyLocked = lockedStatuses.includes(currentStatus);
 
@@ -501,13 +507,15 @@ export const updateSupplierInvoice = catchAsync(
 
         const isEnteringInactive = lockedStatuses.includes(targetStatus);
 
+        //100
         const oldShippingAndFees = supplierInvoice.shippingAndFees || 0;
+        //90
         const newShippingAndFees = isEnteringInactive
           ? 0
           : typeof body.shippingAndFees === "number"
             ? body.shippingAndFees
             : oldShippingAndFees;
-
+        //10
         const deltaShipping = newShippingAndFees - oldShippingAndFees;
 
         // ===================== FREIGHT ALLOCATION =====================
@@ -533,10 +541,40 @@ export const updateSupplierInvoice = catchAsync(
 
         // Rate is taken from the invoice as it stands BEFORE this edit: it is
         // the rate the units arriving in this request were quoted at.
+        // 90/10 9
         const freightRate = isFreightCorrection
           ? uniformFreightRate({
               shippingAndFees: newShippingAndFees,
-              items: supplierInvoice.items,
+              // The POST-EDIT ordered quantities. A bill correction spreads
+              // the corrected total "as if allocating from scratch", and the
+              // line-up it must be allocated over is the one this request
+              // leaves behind - not the one it found. Reading the stored
+              // items meant that correcting the freight while also changing
+              // an ordered quantity rated the units against a denominator the
+              // same request then invalidated. Nothing was lost (whatever is
+              // not absorbed stays in the pool and surfaces as
+              // `unallocatedShipping`), but the allocation stopped being
+              // REPRODUCIBLE: an auditor reading the saved invoice could not
+              // derive the rate its own units were stamped at.
+              //
+              // `.toObject()` is load-bearing. These are Mongoose
+              // subdocuments, and spreading one yields its `$__`/`_doc`
+              // internals rather than the schema fields, so `orderedQuantity`
+              // would arrive `undefined` and every line would count as zero
+              // ordered - handing back a rate of 0.
+              items: supplierInvoice.items.map((item) => {
+                const incoming = body.items?.find(
+                  (bi) => bi._id?.toString() === item._id.toString(),
+                );
+                return {
+                  ...(item as any).toObject(),
+                  orderedQuantity:
+                    incoming?.orderedQuantity !== undefined
+                      ? Number(incoming.orderedQuantity)
+                      : item.orderedQuantity,
+                  isReturned: item.isReturned || isEnteringInactive,
+                };
+              }),
             })
           : currentFreightRate(supplierInvoice);
 
@@ -544,10 +582,11 @@ export const updateSupplierInvoice = catchAsync(
         const productBulkOps: any[] = [];
         const stockLogs: any[] = [];
 
-        let calcSubTotal = 0,
-          calcTax = 0,
-          calcDiscount = 0,
-          calcGrand = 0;
+        // Unused variables
+        // let calcSubTotal = 0,
+        //   calcTax = 0,
+        //   calcDiscount = 0,
+        //   calcGrand = 0;
 
         let totalOrderedQty = 0,
           totalReceivedQty = 0;
@@ -571,7 +610,7 @@ export const updateSupplierInvoice = catchAsync(
 
           // Same rule as updateSupplierItem: a short-closed line is settled
           // against a credit note and must not be edited underneath it.
-          //! This line would block the updates for the list/sale price, i think it should only block updates for other properties
+
           if (incomingInputItem && itemCopy.isShortClosed) {
             throw new AppError(
               `Line ${itemCopy._id} was short-closed and is settled, so it cannot be edited. Remove it from the payload to update the rest of the invoice.`,
@@ -596,7 +635,7 @@ export const updateSupplierInvoice = catchAsync(
             incomingRetail !== invoiceOriginalRetail;
           const isChangingSale =
             incomingSale !== undefined && incomingSale !== invoiceOriginalSale;
-
+          //! What happens after we block the admin from changing the listPrice down below? how do we allow the admin to change it after we throw the error? Need to look at this issue.
           if (
             isChangingRetail &&
             db.listPrice !== itemCopy.originalRetailPriceBaseline
@@ -615,7 +654,7 @@ export const updateSupplierInvoice = catchAsync(
           }
 
           const itemQty = Number(itemCopy.orderedQuantity) || 0;
-
+          // 3
           const rawNextReceivedQty = incomingInputItem
             ? Number(incomingInputItem.receivedQuantity)
             : Number(itemCopy.receivedQuantity);
@@ -623,23 +662,62 @@ export const updateSupplierInvoice = catchAsync(
           const rawNextOrderedQty = incomingInputItem
             ? Number(incomingInputItem.orderedQuantity)
             : Number(itemCopy.orderedQuantity);
-
+          // 5
           const oldReceivedQty = isAlreadyLocked
             ? 0
             : Number(itemCopy.receivedQuantity) || 0;
           const targetReceivedQty = isEnteringInactive ? 0 : rawNextReceivedQty;
+
+          // -2
           const deltaReceivedQty = targetReceivedQty - oldReceivedQty;
 
-          // Uncommented and fixed: Only blocks if reducing received qty on touched stock
-          if (deltaReceivedQty < 0) {
-            const isTouched = await isStockTouched({
+          // ONE touched check per line. Reducing the received quantity and
+          // re-costing units already received are different offences, but the
+          // question put to the database is identical - has anything consumed
+          // this product since the invoice date - and the admin can do both in
+          // the same request, which used to issue that same query twice inside
+          // a write transaction.
+          const freightAlreadyAbsorbed = Number(itemCopy.shippingAbsorbed) || 0;
+          const willBeInactive =
+            invoiceItem.isReturned ||
+            targetStatus === "canceled" ||
+            isEnteringInactive;
+
+          const isReducingReceived = deltaReceivedQty < 0;
+
+          // Isolate the RE-RATING of units already on the shelf from the
+          // freight the newly arriving units are about to absorb. The old test
+          // compared line TOTALS, which conflates the two: raise the received
+          // quantity while the corrected rate falls and the two movements can
+          // cancel to within a cent, skipping the check entirely and silently
+          // re-costing stock that has already been sold. Asking it of
+          // `oldReceivedQty` alone answers the only question that matters -
+          // are units that are already on the shelf about to be re-valued?
+          const isReRatingReceivedUnits =
+            isFreightCorrection &&
+            oldReceivedQty > 0 &&
+            !willBeInactive &&
+            Math.abs(
+              freightToAbsorb(oldReceivedQty, freightRate) -
+                freightAlreadyAbsorbed,
+            ) >= 0.01;
+
+          if (isReducingReceived || isReRatingReceivedUnits) {
+            const touchedLog = await isStockTouched({
               productId: itemCopy.product.toString(),
               date: supplierInvoice.createdAt,
               session,
             });
-            if (isTouched) {
+            if (touchedLog) {
+              const causes: string[] = [];
+              if (isReducingReceived)
+                causes.push("reduce the received quantity");
+              if (isReRatingReceivedUnits)
+                causes.push(
+                  "correct the landed cost of units already received",
+                );
               throw new AppError(
-                "Cannot reduce received quantity. Stock from this batch has already been consumed (e.g., sold or adjusted). Please use a 'Supplier Return' instead.",
+                `Cannot ${causes.join(" or ")} for '${db.name}': stock from this batch has already been consumed (sold or adjusted), so it can no longer be re-costed. Raise a Supplier Return for goods going back, or a Debit/Credit Note for a cost correction.`,
                 403,
               );
             }
@@ -654,8 +732,27 @@ export const updateSupplierInvoice = catchAsync(
           let stockChange = deltaReceivedQty;
           let reason: StockChangeReason = "supplier-restock";
 
-          if (lockedStatuses.includes(targetStatus) || stockChange < 0)
-            reason = "supplier-return";
+          // NOT "supplier-return" for either of these. A return is goods
+          // physically going back to the supplier, which only ever happens
+          // through a `SupplierReturn` - and tagging these rows that way
+          // poisons the audit trail, because filtering the ledger on
+          // "supplier-return" then turns up invoice corrections that were
+          // never returns.
+          //
+          // Reducing the received quantity here is the admin correcting what
+          // they typed; the goods never arrived in the first place. That is
+          // "manual-correction", which is what `updateSupplierItem` already
+          // calls the identical edit.
+          //
+          // Cancelling the invoice is a different event again: nothing was
+          // mistyped and nothing went back, the whole document was voided, so
+          // everything it put on the shelf comes off. It gets its own reason
+          // rather than being folded in with a typo fix.
+          if (lockedStatuses.includes(targetStatus)) {
+            reason = "invoice-canceled";
+          } else if (stockChange < 0) {
+            reason = "manual-correction";
+          }
 
           itemCopy.orderedQuantity = rawNextOrderedQty;
           itemCopy.newRetailPrice = finalRetailPrice;
@@ -688,6 +785,7 @@ export const updateSupplierInvoice = catchAsync(
           const lineTax = itemTaxPerUnit * itemQty;
 
           // ---------- freight for this line ----------
+          // 100
           const freightBefore = Number(itemCopy.shippingAbsorbed) || 0;
           let freightAfter = freightBefore;
 
@@ -697,23 +795,13 @@ export const updateSupplierInvoice = catchAsync(
           } else if (isFreightCorrection) {
             // (a) Bill correction: re-stamp the received units at the new rate.
             //     Only legitimate while that stock is untouched.
+            // 5 * 9 = 45
+            //     ALL received units land at the corrected uniform rate, old
+            //     and new alike - that is what makes it a bill correction
+            //     rather than a re-spread. Whether that is allowed was
+            //     settled by the single `isStockTouched` check above, which
+            //     tests the re-rating of `oldReceivedQty` in isolation.
             freightAfter = freightToAbsorb(targetReceivedQty, freightRate);
-            if (
-              oldReceivedQty > 0 &&
-              Math.abs(freightAfter - freightBefore) >= 0.01
-            ) {
-              const isTouched = await isStockTouched({
-                productId: itemCopy.product.toString(),
-                date: supplierInvoice.createdAt,
-                session,
-              });
-              if (isTouched) {
-                throw new AppError(
-                  `Cannot change the shipping total: stock received for '${db.name}' on this invoice has already been consumed, so its landed cost can no longer be corrected. Use a Debit/Credit Note instead.`,
-                  403,
-                );
-              }
-            }
           } else if (deltaReceivedQty > 0) {
             // (b) Units arriving now freeze their share of what is unabsorbed.
             freightAfter =
@@ -732,13 +820,13 @@ export const updateSupplierInvoice = catchAsync(
           const freightDelta = freightAfter - freightBefore;
 
           itemCopy.netLineTotal = lineNetTotal(itemCopy);
-
-          if (!itemCopy.isReturned) {
-            calcSubTotal += lineGross;
-            calcDiscount += lineDisc;
-            calcTax += lineTax;
-            calcGrand += itemCopy.netLineTotal;
-          }
+          // This isn't needed anymore
+          // if (!itemCopy.isReturned) {
+          //   calcSubTotal += lineGross;
+          //   calcDiscount += lineDisc;
+          //   calcTax += lineTax;
+          //   calcGrand += itemCopy.netLineTotal;
+          // }
 
           const baseCostPerUnit =
             itemCostPerUnit - itemDiscPerUnit + itemTaxPerUnit;
@@ -748,6 +836,7 @@ export const updateSupplierInvoice = catchAsync(
           // freight this line actually gained or released. There is no longer a
           // term that re-prices previously received units because the ordered
           // quantity elsewhere changed — that was the bug this refactor removes.
+          // 20
           const totalFinancialDelta = valueOfQuantityChange + freightDelta;
           const currentWarehouseValue = db.weightedAverageCost * db.stock;
 
@@ -806,32 +895,102 @@ export const updateSupplierInvoice = catchAsync(
           }
 
           if (stockChange !== 0 || wacChanged) {
-            // Landed cost of the units that actually moved: base cost plus the
-            // freight they froze, which is exactly totalFinancialDelta.
-            const costPerMovedUnit =
-              deltaReceivedQty !== 0
-                ? Math.abs(totalFinancialDelta / deltaReceivedQty)
-                : 0;
-            let logReason: StockChangeReason = reason;
+            // CORRECTING THE FREIGHT WHILE ALSO MOVING THE RECEIVED QUANTITY
+            // IS TWO ECONOMIC EVENTS, and one row cannot describe both.
+            //
+            // Line ordered 10 at base 10, freight 100 over 10 ordered, 5
+            // received: 50 frozen, those units landed at 20 each. The admin now
+            // corrects the freight bill to 50 AND receives 3 more. What really
+            // happened is a RECEIPT of 3 units at base 10 + the corrected rate
+            // 5 = 15 each (+45), and a REVALUATION of the 5 already on the
+            // shelf from 20 down to 15 (-25). Net +20 - which is what
+            // `totalFinancialDelta` says, and the WAC it produces is right.
+            //
+            // But a single row then reports "3 units moved at 20/3 = 6.67
+            // each", a cost no unit ever had, because the revaluation of the
+            // OLD units is being divided by the NEW units. So the two are
+            // separated, and they sum back exactly to totalFinancialDelta.
+            const oldFreightPerUnit =
+              oldReceivedQty > 0 ? freightBefore / oldReceivedQty : 0;
 
-            if (stockChange === 0 && wacChanged) {
-              logReason = "cost-adjustment";
+            // Freight belonging to the units that actually moved: arrivals
+            // absorb at the rate in force, departures release exactly what
+            // they froze (not today's rate).
+            const movementFreight =
+              deltaReceivedQty > 0
+                ? freightToAbsorb(deltaReceivedQty, freightRate)
+                : deltaReceivedQty < 0
+                  ? oldFreightPerUnit * deltaReceivedQty
+                  : 0;
+
+            // 45
+            const movementValue = valueOfQuantityChange + movementFreight;
+            // Whatever is left of the line's freight delta re-values units
+            // already on the shelf. Zero unless the freight total was
+            // corrected, so the ordinary receive path still writes one row.
+            const revaluationValue = formatNumberToFixed(
+              totalFinancialDelta - movementValue,
+              2,
+            );
+
+            // The product's value moves in two steps, so the rows chain:
+            // previousWac -> wacAfterMovement -> formatedWac.
+            const wacAfterMovement =
+              newStock > 0
+                ? formatNumberToFixed(
+                    (currentWarehouseValue + movementValue) / newStock,
+                    4,
+                  )
+                : db.weightedAverageCost;
+
+            if (stockChange !== 0) {
+              stockLogs.push({
+                product: db._id.toString(),
+                previousStock: db.stock,
+                change: stockChange,
+                currentStock: newStock,
+                // Magnitude: `change` already carries the direction.
+                unitCost: formatNumberToFixed(
+                  Math.abs(movementValue / stockChange),
+                  2,
+                ),
+                previousWac: db.weightedAverageCost,
+                currentWac: wacAfterMovement,
+                totalValueChange: formatNumberToFixed(movementValue, 2),
+                user: user._id,
+                referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+                referenceId: supplierInvoice._id,
+                reason,
+              });
             }
 
-            stockLogs.push({
-              product: db._id.toString(),
-              previousStock: db.stock,
-              change: stockChange,
-              currentStock: newStock,
-              unitCost: formatNumberToFixed(costPerMovedUnit, 2),
-              previousWac: db.weightedAverageCost,
-              currentWac: formatedWac,
-              totalValueChange: formatNumberToFixed(totalFinancialDelta, 2),
-              user: user._id,
-              referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
-              referenceId: supplierInvoice._id,
-              reason: logReason,
-            });
+            if (Math.abs(revaluationValue) >= 0.01) {
+              stockLogs.push({
+                product: db._id.toString(),
+                previousStock: newStock,
+                change: 0,
+                currentStock: newStock,
+                // No units moved, so there is no moved-unit cost: the
+                // revaluation convention is the NEW per-unit landed cost of
+                // what is on the line. `itemCopy` already carries the new
+                // receivedQuantity and shippingAbsorbed at this point.
+                unitCost:
+                  targetReceivedQty > 0
+                    ? formatNumberToFixed(
+                        receivedLineValue(itemCopy) / targetReceivedQty,
+                        2,
+                      )
+                    : 0,
+                previousWac:
+                  stockChange !== 0 ? wacAfterMovement : db.weightedAverageCost,
+                currentWac: formatedWac,
+                totalValueChange: revaluationValue,
+                user: user._id,
+                referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+                referenceId: supplierInvoice._id,
+                reason: "cost-adjustment",
+              });
+            }
           }
 
           totalReceivedQty += rawNextReceivedQty;
@@ -1945,7 +2104,7 @@ export const deleteSupplierInvoice = catchAsync(
         // }
         // -----------------------
 
-        // NOTE: this block is currently unreachable. The `someIsReceived`
+        //! NOTE: this block is currently unreachable. The `someIsReceived`
         // guard above throws whenever anything was received, and
         // `activeItems` below only keeps received lines. It used to check
         // `fulfillmentStatus` for "approved", a value that enum never holds.
@@ -1963,8 +2122,6 @@ export const deleteSupplierInvoice = catchAsync(
         if (uniqueIds.size !== itemsIds.length) {
           throw new Error("Duplicate products detected");
         }
-
-        //! Just like the updateSupplierInvoice controller we are calculating the shipping cost based on only the unreturned items. this may cause some accounting problems down the line. LOOK INTO THAT.
 
         // If the invoice is live and has items, we MUST remove the stock to prevent "Ghost Stock"
 
@@ -2440,6 +2597,273 @@ A separate feature where a warehouse worker just scans a barcode and types in a 
 
 The error message is essentially telling the user: "You are trying to receive items on a Draft document. If you want to skip the approval process, go use the Direct Receive feature instead of editing this draft." If your application doesn't have a "Direct Receive" feature yet, you might want to reword that error message to just: "Cannot record received quantities on a Draft or Submitted purchase order. Switch status to Approved first."
 */
+/**
+ * Adds ONE line to an existing invoice. This is the targeted version of
+ * `addBoughtItem`, which is left in place untouched.
+ *
+ * The difference is scope. `addBoughtItem` loads every product the invoice
+ * references and then walks every line, but the only line whose stock, WAC or
+ * freight can move is the one being added - frozen freight means existing
+ * lines keep exactly what they absorbed, and nothing else about them changes.
+ * So that walk did three things it should not:
+ *
+ *   - one `Product.bulkWrite` entry PER PRODUCT, re-writing `stock`,
+ *     `weightedAverageCost` and `isAvailable` to the values they already
+ *     held. On a thirty-line invoice that is thirty no-op writes inside the
+ *     transaction, each one a chance to clobber a concurrent update.
+ *   - `netLineTotal` recomputed on every line, a number that cannot have
+ *     changed because nothing about those lines moved.
+ *   - the retail/sale sanity check run with the NEW line's `newRetailPrice`
+ *     and `newSalePrice` against EVERY existing product, so the request can
+ *     be rejected while naming a product the admin never touched.
+ *
+ * Two more things are fixed here rather than carried over:
+ *
+ *   - **The freight rate is computed with the new line actually in the
+ *     denominator.** The old call passed `{ ...subdocument, receivedQuantity: 0 }`,
+ *     and spreading a Mongoose subdocument yields its `$__`/`_doc` internals,
+ *     NOT the schema fields - so `orderedQuantity` arrived as `undefined`, the
+ *     line contributed 0 open units, and the rate was computed over the other
+ *     lines only. Where the new line was the sole open one, `openQuantity`
+ *     reached 0 and `currentFreightRate` returned 0, so the line absorbed no
+ *     freight at all even with freight sitting unabsorbed. `.toObject()` and
+ *     an index match fix both.
+ *   - **The line is matched by position, not by product id.** The old
+ *     `i.product.toString() === newProductId` also matched EXISTING lines for
+ *     the same product - legitimate, since a product may appear on several
+ *     lines - and zeroed their received quantity too, inflating the open-unit
+ *     denominator and under-rating the new units.
+ *
+ * Stock goes through the shared `updateProductsStock` helper, so it is a
+ * guarded `$inc` rather than an absolute `$set` of a figure read earlier in
+ * the request.
+ */
+export const addInvoiceItem = catchAsync(
+  async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const {
+      newRetailPrice,
+      newSalePrice,
+      ...rest
+    }: AddSupplierInvoiceItemInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const supplierInvoice =
+        await SupplierInvoice.findById(id).session(session);
+      if (!supplierInvoice)
+        throw new AppError("Supplier invoice not found", 404);
+
+      // Snapshot what this invoice owes BEFORE any change (see
+      // supplierBalance.service).
+      const unpaidBefore = invoiceUnpaidContribution(supplierInvoice);
+
+      const receivedQty = Number(rest.receivedQuantity) || 0;
+      const orderedQty = Number(rest.orderedQuantity) || 0;
+
+      if (
+        (supplierInvoice.status === "draft" ||
+          supplierInvoice.status === "submitted") &&
+        receivedQty > 0
+      ) {
+        throw new AppError(
+          "Cannot record received quantities on a Draft or Submitted purchase order. Switch status to Approved first.",
+          400,
+        );
+      }
+
+      if (receivedQty > orderedQty) {
+        throw new AppError(
+          "Quantity error: the received quantity cannot be greater than the ordered quantity.",
+          400,
+        );
+      }
+
+      // The ONE product this request can touch.
+      const dbProduct = await Product.findById(rest.product).session(session);
+      if (!dbProduct)
+        throw new AppError(
+          "The selected product does not exist in the catalog",
+          404,
+        );
+
+      const finalRetailPrice = newRetailPrice ?? dbProduct.listPrice;
+      const finalSalePrice = newSalePrice ?? dbProduct.salePrice;
+
+      if (finalSalePrice > 0 && finalSalePrice >= finalRetailPrice) {
+        throw new AppError(
+          `Validation failed: the sale price cannot be greater than or equal to the retail price for '${dbProduct.name}'.`,
+          400,
+        );
+      }
+
+      supplierInvoice.items.push({
+        ...rest,
+        product: dbProduct._id,
+        netLineTotal: 0,
+        shippingAbsorbed: 0,
+        isReturned: false,
+        ...(newRetailPrice !== undefined
+          ? { originalRetailPriceBaseline: dbProduct.listPrice }
+          : {}),
+      } as IInvoiceItem);
+
+      // The live subdocument Mongoose cast and appended - mutating the plain
+      // object handed to push() would change nothing.
+      const addedIndex = supplierInvoice.items.length - 1;
+      const addedLine = supplierInvoice.items[addedIndex] as IInvoiceItem;
+
+      const totalShippingAndFees = supplierInvoice.shippingAndFees || 0;
+
+      // FREIGHT: adding a line does NOT re-price goods that already arrived.
+      // The new line's unreceived units join the pool of units waiting to
+      // absorb whatever is still unabsorbed, and if the line is received in
+      // this same request it freezes its share at that rate.
+      //
+      // The new line's units count as still-to-arrive while the rate is
+      // worked out, even when they are being received right now: they have
+      // absorbed nothing yet, so leaving them out of the denominator would
+      // hand them a share meant for other open units. `.toObject()` is what
+      // makes that actually true - see the note on this function.
+      const freightRate = currentFreightRate({
+        shippingAndFees: totalShippingAndFees,
+        items: supplierInvoice.items.map((i, index) =>
+          index === addedIndex
+            ? { ...(i as any).toObject(), receivedQuantity: 0 }
+            : i,
+        ),
+      });
+
+      addedLine.shippingAbsorbed = freightToAbsorb(receivedQty, freightRate);
+      addedLine.netLineTotal = lineNetTotal(addedLine);
+
+      // ---- stock and WAC, for this product only ----
+      const lineReceivedValue = receivedLineValue(addedLine);
+      const newStock = dbProduct.stock + receivedQty;
+
+      let updatedWac = dbProduct.weightedAverageCost;
+      if (receivedQty > 0 && newStock > 0) {
+        updatedWac =
+          (dbProduct.weightedAverageCost * dbProduct.stock +
+            lineReceivedValue) /
+          newStock;
+      }
+
+      if (updatedWac < 0 || isNaN(updatedWac)) {
+        throw new AppError(
+          `WAC calculation produced an invalid result (${updatedWac}) for product ${dbProduct._id}. Aborting to protect inventory valuation.`,
+          500,
+        );
+      }
+
+      const formattedWac = formatNumberToFixed(updatedWac, 4);
+
+      if (receivedQty > 0) {
+        // Guarded $inc through the shared helper, not an absolute $set of a
+        // stock figure read earlier in this request.
+        await updateProductsStock(
+          [
+            {
+              id: dbProduct._id.toString(),
+              change: receivedQty,
+              currentStock: newStock,
+              newWeightedAverageCost: formattedWac,
+            },
+          ],
+          session,
+        );
+
+        // A MOVEMENT row: unitCost is the landed cost of the units that
+        // arrived, as a positive magnitude, and change * unitCost reproduces
+        // totalValueChange. See the StockLog contract in CLAUDE.md.
+        await StockLogs.create(
+          [
+            {
+              product: dbProduct._id,
+              change: receivedQty,
+              previousStock: dbProduct.stock,
+              currentStock: newStock,
+              unitCost: formatNumberToFixed(lineReceivedValue / receivedQty, 2),
+              previousWac: dbProduct.weightedAverageCost,
+              currentWac: formattedWac,
+              totalValueChange: formatNumberToFixed(lineReceivedValue, 2),
+              reason: "supplier-restock",
+              referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+              referenceId: supplierInvoice._id,
+              user: user._id,
+            },
+          ],
+          { session, ordered: true },
+        );
+      }
+
+      // Catalogue prices are a separate concern from stock, and only move if
+      // the admin actually sent new ones.
+      const priceUpdate: Record<string, any> = {};
+      if (
+        newRetailPrice !== undefined &&
+        newRetailPrice !== dbProduct.listPrice
+      )
+        priceUpdate.listPrice = newRetailPrice;
+      if (newSalePrice !== undefined && newSalePrice !== dbProduct.salePrice)
+        priceUpdate.salePrice = newSalePrice;
+
+      if (Object.keys(priceUpdate).length > 0) {
+        await Product.updateOne(
+          { _id: dbProduct._id },
+          { $set: priceUpdate },
+          { session },
+        );
+      }
+
+      // ---- invoice-level figures, over the full line-up ----
+      // Freight and the totals are properties of the whole document, so these
+      // still READ every line - they just never write to one.
+      supplierInvoice.fulfillmentStatus =
+        determineSupplierInvoiceFulfillmentStatus(supplierInvoice.items);
+      supplierInvoice.fulfilledAt =
+        supplierInvoice.fulfillmentStatus === "received"
+          ? new Date()
+          : undefined;
+
+      const totals = computeInvoiceTotals(
+        supplierInvoice.items,
+        totalShippingAndFees,
+      );
+      supplierInvoice.subTotal = totals.subTotal;
+      supplierInvoice.totalDiscount = totals.totalDiscount;
+      supplierInvoice.totalTax = totals.totalTax;
+      supplierInvoice.grandTotal = totals.grandTotal;
+
+      supplierInvoice.paymentStatus = determinePaymentStatus(
+        supplierInvoice.amountPaid,
+        supplierInvoice.grandTotal,
+      );
+
+      const saved = await supplierInvoice.save({ session });
+
+      // (grandTotal - amountPaid), so adding a line to an already-paid
+      // invoice re-opens only the new amount.
+      await syncSupplierBalances(
+        saved.supplierId,
+        {
+          unpaidInvoices: invoiceUnpaidContribution(saved) - unpaidBefore,
+        },
+        session,
+      );
+
+      return saved;
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Item added to the invoice",
+      data: result,
+    });
+  },
+);
+
 export const updateSupplierItem = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     const { invoiceId, itemId } = req.params;
@@ -2621,8 +3045,9 @@ export const updateSupplierItem = catchAsync(
 
           let stockReason: StockChangeReason = "cost-adjustment";
           if (changeInStock > 0) stockReason = "supplier-restock";
-          // should we allow the admin to adjust the stock from that controller? we have a schema called supplerReturn which we allow the admin to process returns, should we keep allow it but change the teason to 'manual correction'?
-          //! Answer: Yes, becasue above we already block the admin from changing the received quantity if the stock has been touched, so if the stock is being reduced it means the admin is just adjusting the stock and not returning it to the supplier. So we can change the reason to 'manual correction' instead of 'supplier-return', If the admin wants to return something they would have to issue a supplier return instead of just reducing the stock from the invoice.
+
+          //!  Becasue above we already block the admin from changing the received quantity if the stock has been touched, so if the stock is being reduced it means the admin is just adjusting the stock and not returning it to the supplier. So we can change the reason to 'manual correction' instead of 'supplier-return', If the admin wants to return something they would have to issue a supplier return instead of just reducing the stock from the invoice.
+
           if (changeInStock < 0) stockReason = "manual-correction";
 
           // 4. Setup product cache & global shipping recalculations
@@ -2726,26 +3151,110 @@ export const updateSupplierItem = catchAsync(
                   : dbP.weightedAverageCost; // NEVER set to 0
 
               if (changeInStock !== 0 || receivedValueDelta !== 0) {
-                stockLogs.push({
-                  product: dbProduct._id,
-                  change: changeInStock,
-                  previousStock: dbP.stock,
-                  currentStock: finalStockPool,
-                  unitCost:
-                    effectiveNewReceivedQty > 0
-                      ? formatNumberToFixed(
-                          newLineReceivedTotal / effectiveNewReceivedQty,
-                          2,
-                        )
-                      : 0,
-                  previousWac: dbProduct.weightedAverageCost,
-                  currentWac: formatNumberToFixed(updatedWac, 4),
-                  totalValueChange: formatNumberToFixed(receivedValueDelta, 2),
-                  reason: changeInStock === 0 ? "cost-adjustment" : stockReason,
-                  referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
-                  referenceId: supplierInvoice._id,
-                  user: user._id,
-                });
+                // RECEIVING UNITS AND RE-PRICING THE LINE ARE TWO ECONOMIC
+                // EVENTS, and nothing here stops the admin doing both in one
+                // request: the financial barrier above only blocks a cost
+                // edit once money has moved or the stock has been consumed,
+                // so on an unpaid, untouched invoice `costPriceBeforeTax` and
+                // `receivedQuantity` can change together.
+                //
+                // When they do, `receivedValueDelta` mixes the new units
+                // arriving at the NEW cost with the re-pricing of the units
+                // already on the shelf. Dividing that blend by the arriving
+                // quantity reports a per-unit cost no unit ever had - the
+                // same fault `updateSupplierInvoice` had for a freight
+                // correction made alongside a receipt.
+                //
+                // Splitting it is exact, and the two terms sum back to
+                // `receivedValueDelta`:
+                //
+                //   movement    = newBase * changeInStock + freight delta
+                //   revaluation = oldReceivedQty * (newBase - oldBase)
+                //
+                // ALL of this line's freight delta belongs to the movement,
+                // because `updateSupplierItem` never re-stamps freight on
+                // units already received - arrivals absorb at the current
+                // rate, departures release exactly what they froze, and
+                // re-rating the shelf is a bill correction, which lives in
+                // `updateSupplierInvoice`.
+                const newBasePerUnit = baseUnitCost(i);
+                const newFreightAbsorbed = Number(i.shippingAbsorbed) || 0;
+
+                const movementValue =
+                  newBasePerUnit * changeInStock +
+                  (newFreightAbsorbed - oldFreightAbsorbed);
+                const revaluationValue = formatNumberToFixed(
+                  receivedValueDelta - movementValue,
+                  2,
+                );
+
+                // Value moves in two steps, so the rows chain:
+                // previousWac -> wacAfterMovement -> updatedWac.
+                const wacAfterMovement =
+                  finalStockPool > 0
+                    ? formatNumberToFixed(
+                        (dbProduct.weightedAverageCost * dbP.stock +
+                          movementValue) /
+                          finalStockPool,
+                        4,
+                      )
+                    : dbProduct.weightedAverageCost;
+
+                if (changeInStock !== 0) {
+                  // A MOVEMENT row. `unitCost` is the cost of the units that
+                  // moved, as a positive magnitude (`change` carries the
+                  // direction), so change * unitCost === totalValueChange.
+                  // The line's post-update AVERAGE is not it: that describes
+                  // what remains, while the log describes what moved.
+                  stockLogs.push({
+                    product: dbProduct._id,
+                    change: changeInStock,
+                    previousStock: dbP.stock,
+                    currentStock: finalStockPool,
+                    unitCost: formatNumberToFixed(
+                      Math.abs(movementValue / changeInStock),
+                      2,
+                    ),
+                    previousWac: dbProduct.weightedAverageCost,
+                    currentWac: wacAfterMovement,
+                    totalValueChange: formatNumberToFixed(movementValue, 2),
+                    reason: stockReason,
+                    referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+                    referenceId: supplierInvoice._id,
+                    user: user._id,
+                  });
+                }
+
+                if (Math.abs(revaluationValue) >= 0.01) {
+                  // A REVALUATION row. No units moved, so there is no
+                  // moved-unit cost and the identity cannot hold for any
+                  // value. Same convention as `adjustSupplierItemCost`:
+                  // `unitCost` is the NEW per-unit cost, and the WAC pair
+                  // plus the signed `totalValueChange` carry the movement.
+                  stockLogs.push({
+                    product: dbProduct._id,
+                    change: 0,
+                    previousStock: finalStockPool,
+                    currentStock: finalStockPool,
+                    unitCost:
+                      effectiveNewReceivedQty > 0
+                        ? formatNumberToFixed(
+                            newLineReceivedTotal / effectiveNewReceivedQty,
+                            2,
+                          )
+                        : 0,
+                    previousWac:
+                      changeInStock !== 0
+                        ? wacAfterMovement
+                        : dbProduct.weightedAverageCost,
+                    currentWac: formatNumberToFixed(updatedWac, 4),
+                    totalValueChange: revaluationValue,
+                    reason: "cost-adjustment",
+                    referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+                    referenceId: supplierInvoice._id,
+                    user: user._id,
+                  });
+                }
               }
             }
             // NOTE: the other lines on this invoice are deliberately left
@@ -3049,9 +3558,18 @@ export const deleteSupplierItem = catchAsync(
             previousStock: dbProduct.stock,
             change: stockChange,
             currentStock: newStock,
-            unitCost: formatNumberToFixed(
-              totalFinancialDelta / (oldReceivedQty || 1),
-              2,
+            // `totalFinancialDelta` is already NEGATIVE here (value leaving),
+            // so dividing it gave a negative unit cost and
+            // `change * unitCost` came out POSITIVE while
+            // `totalValueChange` was negative - the two fields disagreeing on
+            // the direction of the same movement. A unit cost is a magnitude;
+            // `change` carries the sign. This is what the Math.abs() in
+            // deleteSupplierInvoice is for, and it was missing here.
+            unitCost: Math.abs(
+              formatNumberToFixed(
+                totalFinancialDelta / (oldReceivedQty || 1),
+                2,
+              ),
             ),
             previousWac: dbProduct.weightedAverageCost,
             currentWac: formattedWac,
@@ -6120,6 +6638,9 @@ export const shortCloseSupplierItem = catchAsync(
       note.amountSettled = appliedToInvoice;
       await note.save({ session });
 
+      // Link the line to its note so a reopen can find exactly this one.
+      item.shortCloseNoteId = note._id;
+
       let transaction = null;
       if (appliedToInvoice > 0) {
         invoice.amountPaid = formatNumberToFixed(
@@ -6200,6 +6721,223 @@ export const shortCloseSupplierItem = catchAsync(
       status: "success",
       message: `Line short-closed. ${result.undeliveredQuantity} undelivered unit(s) credited.`,
       data: result,
+    });
+  },
+);
+
+/**
+ * UNDO A SHORT-CLOSE RAISED IN ERROR.
+ * PATCH /supplierInvoices/:invoiceId/items/:itemId/reopen-short-close
+ *
+ * The admin closed a line as "never arriving" and was wrong - the goods are
+ * coming after all, or they picked the wrong line. This is NOT the way to
+ * correct a short-close whose NUMBERS were wrong: amounts are corrected by
+ * raising another note, never by rewriting one. This says the event itself
+ * never happened.
+ *
+ * WHY THE NOTE IS VOIDED AND NOT DELETED. `noteNumber` comes from a counter,
+ * so deleting leaves a gap in a numbered sequence issued against a supplier -
+ * exactly what an audit looks for, and indistinguishable from a note that was
+ * issued and then hidden. A voided note says "this number exists, and it is
+ * void". It contributes 0 to every balance, because `noteContribution()` and
+ * the aggregations in `computeSupplierBalances()` both count only `open` /
+ * `partially_settled` notes.
+ *
+ * WHY THE LEDGER ROW MUST BE REVERSED FIRST, by the admin, rather than here.
+ * If the credit was applied to this invoice, a `FinancialTransaction` recorded
+ * that settlement, and the ledger is append-only: the way to undo a row is
+ * `POST /financialTransactions/:transactionId/reverse`, which writes the
+ * mirror row and walks back the invoice, the note and the balances. Doing it
+ * implicitly here would hide a ledger movement inside an inventory endpoint,
+ * and would duplicate logic that already exists and is already audited. So
+ * this handler refuses while anything is settled, and names the row to
+ * reverse.
+ *
+ * Once the line is reopened its undelivered units rejoin the freight pool
+ * automatically: `openQuantity()` counts them again, so freight that had
+ * surfaced as `unallocatedShipping` becomes allocatable to them. That works
+ * only because `unallocatedShipping` is derived and was never committed.
+ */
+export const reopenShortClosedItem = catchAsync(
+  async (req: Request, res: Response) => {
+    const { invoiceId, itemId } = req.params;
+    const { notes }: ReopenShortClosedItemInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized action, Please log in", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const invoice =
+        await SupplierInvoice.findById(invoiceId).session(session);
+      if (!invoice) throw new AppError("Supplier invoice not found", 404);
+
+      const item = invoice.items.find((i) => i._id.toString() === itemId);
+      if (!item) throw new AppError("Item not found in this invoice", 404);
+
+      if (!item.isShortClosed) {
+        throw new AppError("This line is not short-closed.", 400);
+      }
+
+      // Snapshot before anything moves (see supplierBalance.service).
+      const unpaidBefore = invoiceUnpaidContribution(invoice);
+
+      // The note the short-close raised. Older lines closed before
+      // `shortCloseNoteId` existed have no link; there is nothing to void for
+      // them, so the line is simply reopened.
+      let note = null;
+      let noteCreditBefore = 0;
+      let notePendingBefore = 0;
+
+      if (item.shortCloseNoteId) {
+        note = await DebitCreditNote.findById(item.shortCloseNoteId).session(
+          session,
+        );
+
+        if (note && note.status !== "voided") {
+          const settled = note.amountSettled || 0;
+
+          if (settled > 0) {
+            // A short-close note usually carries TWO SETTLEMENTS THAT MEAN
+            // DIFFERENT THINGS, and the admin has to be able to tell them
+            // apart before undoing anything. Invoice of 1,000 with 800 paid
+            // and 300 of goods never delivered:
+            //
+            //   1. $200 applied to THIS invoice - the outstanding balance.
+            //      No cash ever moved; this only cancelled what was still
+            //      owed. Reversing it makes this invoice owe $200 again.
+            //   2. $100 of spillover, which is value already paid for in
+            //      cash. Spent on ANOTHER invoice, reversing it reopens a debt
+            //      on a document that looks settled today; handed back by the
+            //      supplier, reversing it means that cash has to go to them
+            //      again. Either way it is the row worth warning about: the
+            //      garage drew $100 the supplier turns out never to have owed.
+            //
+            // So every live row is listed with its amount and what it settled,
+            // instead of handing back whichever one findOne happened to pick.
+            //
+            // BOTH KINDS HAVE TO BE QUERIED, because they name the note on
+            // opposite sides of the row. Credit SPENT names it in
+            // `appliedCreditDocumentId` - the source it was drawn from, with
+            // `referenceId` pointing at the invoice it settled. A cash refund
+            // RECEIVED against the note (receiveCreditNoteRefund) names it in
+            // `referenceId`, because the note itself is what was settled, and
+            // sets no `appliedCreditDocumentId` at all. Matching one field
+            // only lists part of the settlement and silently omits the rest,
+            // which is the very thing this itemisation exists to prevent.
+            const liveRows = await FinancialTransaction.find({
+              reversedByTransaction: { $exists: false },
+              $or: [
+                { appliedCreditDocumentId: note._id },
+                {
+                  referenceType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+                  referenceId: note._id,
+                },
+              ],
+            })
+              .select("_id amount transactionType referenceType referenceId")
+              .lean()
+              .session(session);
+
+            const otherInvoiceIds = liveRows
+              .filter(
+                (r: any) =>
+                  r.referenceType === MODEL_NAMES.SUPPLIER_INVOICE &&
+                  String(r.referenceId) !== String(invoice._id),
+              )
+              .map((r: any) => r.referenceId);
+
+            const referenced = otherInvoiceIds.length
+              ? await SupplierInvoice.find({ _id: { $in: otherInvoiceIds } })
+                  .select("invoiceNumber")
+                  .lean()
+                  .session(session)
+              : [];
+            const numberById = new Map(
+              referenced.map((inv: any) => [
+                String(inv._id),
+                inv.invoiceNumber,
+              ]),
+            );
+
+            // Branch on referenceType FIRST: a refund row points at the note,
+            // so treating "not this invoice" as "another invoice" would print
+            // the note's id where an invoice number belongs.
+            const lines = liveRows.map((r: any) => {
+              let what: string;
+              if (
+                r.referenceType === MODEL_NAMES.DEBIT_CREDIT_NOTE &&
+                String(r.referenceId) === String(note!._id)
+              ) {
+                what = `cash the supplier refunded against note ${note!.noteNumber}; reversing it puts that money back on their account, so it has to be returned to them`;
+              } else if (String(r.referenceId) === String(invoice._id)) {
+                what = `closed out this invoice (${invoice.invoiceNumber}); no cash moved, reversing it makes this invoice owe $${r.amount} again`;
+              } else {
+                what = `spent as credit on invoice ${numberById.get(String(r.referenceId)) || r.referenceId}; reversing it makes THAT invoice owe $${r.amount} again`;
+              }
+              return `  - $${r.amount}: ${what}. POST /financialTransactions/${r._id}/reverse`;
+            });
+
+            throw new AppError(
+              `Cannot reopen this line: $${settled} of credit note ${note.noteNumber} has already been settled. Reverse each of these first, then reopen:\n${
+                lines.join("\n") ||
+                "  (no live transaction found - it may already be reversed; check the note's amountSettled)"
+              }`,
+              400,
+            );
+          }
+
+          noteCreditBefore = noteContribution(note).storeCredit;
+          notePendingBefore = noteContribution(note).pendingRefunds;
+
+          note.status = "voided";
+          note.reason =
+            `${note.reason || ""}\n[VOIDED] Short-close reopened${notes ? `: ${notes}` : ""}`.trim();
+          await note.save({ session });
+        }
+      }
+
+      // Reopen the line. The ordered quantity was never touched by the
+      // short-close, so there is nothing to restore there.
+      item.isShortClosed = false;
+      item.shortClosedQuantity = 0;
+      item.shortClosedAt = undefined;
+      item.shortCloseNoteId = undefined;
+
+      // Both statuses go back to reflecting an outstanding line.
+      invoice.fulfillmentStatus = determineSupplierInvoiceFulfillmentStatus(
+        invoice.items,
+      );
+      if (invoice.fulfillmentStatus !== "received") {
+        invoice.fulfilledAt = undefined;
+      }
+      invoice.paymentStatus = determinePaymentStatus(
+        invoice.amountPaid,
+        invoice.grandTotal,
+      );
+
+      await invoice.save({ session });
+
+      // Voiding the note withdraws whatever it was still contributing.
+      const noteAfter = note
+        ? noteContribution(note)
+        : { storeCredit: 0, pendingRefunds: 0 };
+
+      await syncSupplierBalances(
+        invoice.supplierId,
+        {
+          unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
+          storeCredit: noteAfter.storeCredit - noteCreditBefore,
+          pendingRefunds: noteAfter.pendingRefunds - notePendingBefore,
+        },
+        session,
+      );
+
+      return { invoice, voidedNote: note };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Short-close reopened; the line is outstanding again.",
+      data: { data: result },
     });
   },
 );

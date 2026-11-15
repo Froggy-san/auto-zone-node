@@ -182,6 +182,18 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
   { timestamps: true },
 );
 
+// Serves reopenShortClosedItem and reverseFinancialTransaction: the live
+// (unreversed) rows that drew on one credit document. Without it this is a
+// collection scan over the whole ledger, which only grows.
+financialTransactionSchema.index({
+  appliedCreditDocumentId: 1,
+  reversedByTransaction: 1,
+});
+
+// Serves "what settled this document?" - the ledger view of one invoice,
+// return or note.
+financialTransactionSchema.index({ referenceType: 1, referenceId: 1 });
+
 export const FinancialTransaction = mongoose.model<IFinancialTransaction>(
   MODEL_NAMES.FINANCIAL_TRANSACTION,
   financialTransactionSchema,

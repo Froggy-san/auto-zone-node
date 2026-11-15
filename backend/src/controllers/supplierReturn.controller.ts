@@ -4,11 +4,12 @@ import { SupplierReturn } from "../models/supplierReturn.model";
 import { Product } from "../models/product.model";
 import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { AppError } from "../utils/appError";
-import { SupplierInvoice } from "../models/supplierInvoice.model";
+import { IInvoiceItem, SupplierInvoice } from "../models/supplierInvoice.model";
 import {
   CreateSupplierReturnInput,
   SupplierReturnItemInput,
   SupplierUpdateReturnStatusInput,
+  UpdateSupplierReturnDraftInput,
   WriteOffSupplierReturnInput,
 } from "../validators/supplierReturn.validation";
 import { formatNumberToFixed } from "../utils/helper";
@@ -23,7 +24,81 @@ import {
   syncSupplierBalances,
 } from "../services/supplierBalance.service";
 import { updateProductsStock, UpdateStock } from "./product.controller";
+import { baseUnitCost } from "../services/invoiceShipping.service";
 import { MAX_WRITE_OFF_LIMIT } from "../constants";
+
+/**
+ * What the supplier charged for one unit of an invoice line, and what inbound
+ * freight that unit absorbed on its way in. Snapshotted onto every return line
+ * so the return can account for itself later.
+ *
+ * Taken from the invoice rather than derived at read time because the line can
+ * move after the return is raised: a short-close takes units out of the freight
+ * pool, and `shippingAbsorbed` is re-stamped when the freight total is
+ * corrected. The figures that matter are the ones that applied to THESE units,
+ * and only the return knows which those were.
+ *
+ * Freight is held per-unit, not as a total: a line can be received in batches
+ * at different rates, so the absorbed total belongs to all the received units
+ * and the share carried by the few going back is the average of it.
+ *
+ * Refreshed on every draft edit, frozen from shipment on — the draft is still
+ * a proposal, and `updateSupplierReturn` rejects anything past draft.
+ */
+
+//! the way we are formmating the number here isn't consistent, because we are formating the shipping cost by (2) where as we are formatting the number here by (4), it doesn't matter much though because the number doesn't change from the moment of creation, but something to note.
+
+// A NOTE ON UNEQUAL FREIGHT RATES, since the figures below look suspect.
+//
+// A line really can absorb freight at several different rates. Freight 100
+// over 10 ordered gives 10/unit; receive 5 (50 frozen), raise ordered to 12,
+// and the remaining 7 absorb 50/7 = 7.14 each. Two batches of the same line at
+// two rates.
+//
+// That is the freeze working, not a defect, and it does not distort what is
+// stamped here:
+//   - Conservation holds: 50 + 50 is the 100 that was billed. Raising the
+//     ordered quantity re-rates only units that have NOT arrived, which is the
+//     whole point - re-spreading would move WAC on units already received and
+//     possibly sold.
+//   - Once the line is fully received the per-unit average is 100/12 = 8.33,
+//     which is EXACTLY what a flat spread over 12 would have given. The freeze
+//     changes interim WAC and which units carry what; it never changes the
+//     total or the final average.
+//   - So dividing the absorbed total by the received quantity is right: it is
+//     the average freight those units carried, and an average is the correct
+//     answer under a costing method that is itself an average.
+//
+// If the freight BILL genuinely changed, that is a different operation: the
+// admin edits `shippingAndFees`, which re-stamps received lines at
+// `uniformFreightRate()` where the stock is untouched.
+/**
+ * How far along the return's PHYSICAL life each status is. Used to tell a
+ * forward step from a backward one; "canceled" has no rank because it is not a
+ * point on that line but a decision to undo it, and has its own guard.
+ */
+const RETURN_STATUS_RANK = {
+  draft: 0,
+  shipped: 1,
+  delivered: 2,
+  completed: 3,
+} as const;
+
+/** The rank of a status, or undefined for one that is not on the line. */
+const statusRank = (status?: string): number | undefined =>
+  status && status in RETURN_STATUS_RANK
+    ? RETURN_STATUS_RANK[status as keyof typeof RETURN_STATUS_RANK]
+    : undefined;
+
+const snapshotInvoiceCosts = (invoiceItem: IInvoiceItem) => {
+  const received = Number(invoiceItem?.receivedQuantity) || 0;
+  const absorbed = Number(invoiceItem?.shippingAbsorbed) || 0;
+  return {
+    billedUnitCostAtReturn: formatNumberToFixed(baseUnitCost(invoiceItem), 4),
+    inboundFreightPerUnitAtReturn:
+      received > 0 ? formatNumberToFixed(absorbed / received, 4) : 0,
+  };
+};
 
 export const getAllSupplierReturns = getAll(
   SupplierReturn,
@@ -51,11 +126,14 @@ interface CreateSupplierReturnItemInput extends SupplierReturnItemInput {
 /** A return line as a plain object, whether it is a subdocument or already plain. */
 const toPlainItem = (item: any): Record<string, any> =>
   typeof item?.toObject === "function" ? item.toObject() : { ...item };
+
+// This comment is out of place it should be placed into the updateReturnStatus function where it actually matters, i put it here temporarily.
+//! On your isReturned question — don't set it, and don't reduce receivedQuantity. Two reasons: the invoice records what the supplier actually delivered, and that figure is the basis for shippingAbsorbed and for the limit above (hence subtracting at the check instead). More importantly, activeLines() uses isReturned to pull a line out of the freight pool — setting it would re-spread that line's freight onto the other lines at the next bill correction, moving their WAC because something happened to a different product. Nothing currently sets it, so it's a dormant trap; I documented it at both sites.
+
 export const createSupplierReturn = catchAsync(
   async (req: Request, res: Response) => {
     const createdReturn = await runTransactionWithRetry(async (session) => {
       const {
-        supplier,
         originalInvoice,
         returnShippingCost = 0,
         // A fee on the whole return, separate from any per-line fee. See
@@ -64,7 +142,7 @@ export const createSupplierReturn = catchAsync(
         refundMethod,
         notes,
         items,
-      } = req.body;
+      }: CreateSupplierReturnInput = req.body;
 
       const userId = req.user?._id;
       if (!req.user) throw new AppError("Unauthorized", 401);
@@ -74,15 +152,13 @@ export const createSupplierReturn = catchAsync(
       if (!supplierInvoice)
         throw new AppError("Original invoice not found", 404);
 
-      // This return's supplier is who will owe us the refund / grant the store
-      // credit, so it must be the supplier that billed the original invoice.
-      // Otherwise credit could be granted to the wrong supplier's profile.
-      if (supplierInvoice.supplierId.toString() !== supplier.toString()) {
-        throw new AppError(
-          "The selected supplier does not match the supplier on the original invoice.",
-          400,
-        );
-      }
+      // The supplier is NOT taken from the request. Whoever billed the goods
+      // is who owes the refund or grants the store credit, and the invoice
+      // already records that, so reading it from the invoice is the only way
+      // it can be right. Taking it from the client meant a second source of
+      // truth, a mismatch check, and a 400 the admin could do nothing about
+      // except send the value the server already had.
+      const supplier = supplierInvoice.supplierId;
 
       // 1. Fetch all unique products
       const uniqueProductIds = [
@@ -101,36 +177,77 @@ export const createSupplierReturn = catchAsync(
       }
       const productMap = new Map(products.map((p) => [p._id.toString(), p]));
 
-      // 2. OPTIMIZATION: Single DB Call for all drafts containing these products
-      const allDraftsWithTheseProducts = await SupplierReturn.find({
-        returnStatus: "draft",
-        "items.product": { $in: uniqueProductIds },
-      }).session(session);
+      // 2. The limit tallies.
+      // THE TWO LIMITS HAVE DIFFERENT SCOPES, so they get one query each.
+      //
+      //   INVOICE limit - "how many of this line may EVER go back?" Every
+      //     return that is not canceled consumes it permanently. A concluded
+      //     return did not borrow those units, it spent them: the supplier
+      //     credited us for them once and must not be asked to credit them
+      //     twice. Counting drafts alone let an invoice line that received 10
+      //     be returned 10 at a time, for ever.
+      //
+      //   SHELF limit - "do we physically have them to send?" Only DRAFTS
+      //     count here. A shipped or completed return has already taken its
+      //     units off the shelf, so `Product.stock` reflects it; counting it
+      //     again would deduct the same goods twice and block a legitimate
+      //     return.
+      //
+      // Canceled returns count for neither: the goods came back.
+      //
+      // Why two queries rather than one over `{ $ne: "canceled" }` on these
+      // products: that single query grows with the entire RETURN HISTORY of
+      // these products, across every supplier and invoice. A fast-moving part
+      // returned a few units at a time can have hundreds of concluded rows,
+      // and all of them would be loaded to find the handful that mention this
+      // invoice. Each query here is instead bounded by live data:
+      //   - the invoice one by a single invoice's returns, and it needs no
+      //     product filter at all because the tally keys on invoiceItemId;
+      //   - the shelf one by the drafts open right now, which is an
+      //     operational number, not a historical one.
+      const [returnsOnThisInvoice, openDraftsForTheseProducts] =
+        await Promise.all([
+          SupplierReturn.find({
+            originalInvoice,
+            returnStatus: { $ne: "canceled" },
+          })
+            .select("returnStatus items.invoiceItemId items.quantity")
+            .lean()
+            .session(session),
 
-      const draftedItemsMap = new Map(); // Tracks qty drafted from this specific invoice
-      const draftedProductsMap = new Map(); // Tracks qty drafted from the physical shelf
+          SupplierReturn.find({
+            returnStatus: "draft",
+            "items.product": { $in: uniqueProductIds },
+          })
+            .select("items.product items.quantity")
+            .lean()
+            .session(session),
+        ]);
 
-      allDraftsWithTheseProducts.forEach((ret) => {
-        const isForThisInvoice =
-          ret.originalInvoice.toString() === originalInvoice.toString();
+      const draftedItemsMap = new Map<string, number>(); // this line, still in a draft
+      const concludedItemsMap = new Map<string, number>(); // this line, already gone back
+      const draftedProductsMap = new Map<string, number>(); // shelf, held by drafts
 
-        ret.items.forEach((item) => {
-          const prodIdStr = item.product.toString();
-          const itemIdStr = item.invoiceItemId.toString();
+      // Every row here is already scoped to this invoice, so no originalInvoice
+      // comparison is needed - only draft vs concluded.
+      returnsOnThisInvoice.forEach((ret: any) => {
+        const target =
+          ret.returnStatus === "draft" ? draftedItemsMap : concludedItemsMap;
+        (ret.items || []).forEach((item: any) => {
+          const key = String(item.invoiceItemId);
+          target.set(key, (target.get(key) || 0) + (item.quantity || 0));
+        });
+      });
 
-          // Tally for Shelf limits (Only care about the products in our current request)
+      // A matched document brings ALL of its lines, including ones for other
+      // products, so each line is still checked against the request.
+      openDraftsForTheseProducts.forEach((ret: any) => {
+        (ret.items || []).forEach((item: any) => {
+          const prodIdStr = String(item.product);
           if (uniqueProductIds.includes(prodIdStr)) {
             draftedProductsMap.set(
               prodIdStr,
-              (draftedProductsMap.get(prodIdStr) || 0) + item.quantity,
-            );
-          }
-
-          // Tally for Invoice limits (Only if the draft belongs to the SAME original invoice)
-          if (isForThisInvoice) {
-            draftedItemsMap.set(
-              itemIdStr,
-              (draftedItemsMap.get(itemIdStr) || 0) + item.quantity,
+              (draftedProductsMap.get(prodIdStr) || 0) + (item.quantity || 0),
             );
           }
         });
@@ -167,6 +284,26 @@ export const createSupplierReturn = catchAsync(
           );
         }
 
+        // THE TWO IDS MUST AGREE. Nothing else cross-checks them, and a
+        // mismatch corrupts quietly in four directions at once: the invoice
+        // limit is consumed on one line while the shelf is deducted from a
+        // different product, the snapshot below stamps one product's billed
+        // cost and inbound freight onto another product's units, shipment
+        // removes stock at the wrong product's WAC, and `costingVariance`
+        // then compares a book value to a landed cost from an unrelated part.
+        // None of it throws; it just produces numbers that look plausible.
+        if (itemInInvoice.product.toString() !== prodIdStr) {
+          throw new AppError(
+            `Invoice line ${invoiceItemIdStr} did not bill ${dbProduct.name}. A return line must name the product that invoice line is for.`,
+            400,
+          );
+        }
+
+        // Freeze what the supplier billed for these units and the freight they
+        // absorbed, so the concluded return can tell a costing artifact apart
+        // from a real loss.
+        Object.assign(itemCopy, snapshotInvoiceCosts(itemInInvoice));
+
         // Accumulate quantities from the current request payload
         const currentReqItemQty =
           (currentRequestItemTally.get(invoiceItemIdStr) || 0) +
@@ -179,15 +316,31 @@ export const createSupplierReturn = catchAsync(
         currentRequestProductTally.set(prodIdStr, currentReqProdQty);
 
         // --- CHECK 1: INVOICE RECEIVED LIMIT ---
+        // Received on this line, less everything already committed against it
+        // by any live return. `receivedQuantity` is deliberately NOT reduced
+        // when a return concludes - the invoice records what the supplier
+        // actually delivered, and it is the basis for `shippingAbsorbed` - so
+        // the already-returned quantity is subtracted here instead.
         const alreadyDraftedFromInvoice =
           draftedItemsMap.get(invoiceItemIdStr) || 0;
+        const alreadyReturnedFromInvoice =
+          concludedItemsMap.get(invoiceItemIdStr) || 0;
         const totalAttemptedForInvoice =
-          currentReqItemQty + alreadyDraftedFromInvoice;
+          currentReqItemQty +
+          alreadyDraftedFromInvoice +
+          alreadyReturnedFromInvoice;
         const maxReturnableAmount = Number(itemInInvoice.receivedQuantity) || 0;
 
         if (totalAttemptedForInvoice > maxReturnableAmount) {
+          const committed: string[] = [];
+          if (alreadyReturnedFromInvoice > 0)
+            committed.push(
+              `${alreadyReturnedFromInvoice} already returned on a previous return`,
+            );
+          if (alreadyDraftedFromInvoice > 0)
+            committed.push(`${alreadyDraftedFromInvoice} in another draft`);
           throw new AppError(
-            `Cannot return ${totalAttemptedForInvoice} units of ${dbProduct.name}. You only received ${maxReturnableAmount}, and ${alreadyDraftedFromInvoice} are already in a draft return.`,
+            `Cannot return ${currentReqItemQty} units of ${dbProduct.name} against this invoice line. Only ${maxReturnableAmount} were ever received${committed.length ? `, with ${committed.join(" and ")}` : ""}.`,
             400,
           );
         }
@@ -255,24 +408,21 @@ export const createSupplierReturn = catchAsync(
       return newReturn;
     });
 
-    // Respond only after the transaction has committed. Responding inside the
-    // callback replies before commit, and a transient-error retry would then
-    // try to send a second response for the same request.
     return res.status(201).json({
       message: "Supplier return draft created successfully",
       data: createdReturn,
     });
   },
 );
+
 //! Note for the future the controller down below is supposed to allow edits to the already added items inside the supplier return, but it doesn't seem to allow that, instead it allows the adding of new items which isn't needed here, if the admin wants to add a new item/items to the same invoice they would use the create controller above, the adding process inside the update controller makes sense only if the admin wants to add the itmes to this sepcific supplier return for some reason.
 export const updateSupplierReturn = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     const updatedReturn = await runTransactionWithRetry(async (session) => {
       const { id } = req.params;
-      // NOTE: this is a PATCH. Nothing is read with a default here, because a
-      // field the admin did not send must keep its stored value rather than be
-      // reset to 0 or wiped.
-      const { refundMethod, notes, items } = req.body;
+
+      const { refundMethod, notes, items }: UpdateSupplierReturnDraftInput =
+        req.body;
 
       const supplierReturn = await SupplierReturn.findById(id).session(session);
 
@@ -353,10 +503,6 @@ export const updateSupplierReturn = catchAsync(
           );
         }
 
-        // A sent line is complete (the validator requires quantity,
-        // unitRefundAmount and so on), so it replaces the stored one; the
-        // spread keeps any field the schema has but the payload omits, and
-        // preserves the line`s own _id.
         return { ...stored, ...incoming, _id: existing._id };
       });
 
@@ -379,35 +525,81 @@ export const updateSupplierReturn = catchAsync(
 
       const productMap = new Map(products.map((p) => [p._id.toString(), p]));
 
-      // We use $ne (Not Equal) to completely ignore the current draft we are editing
-      const allOtherDraftsWithTheseProducts = await SupplierReturn.find({
-        returnStatus: "draft",
-        _id: { $ne: supplierReturn._id },
-        "items.product": { $in: uniqueProductIds },
-      }).session(session);
+      // The tallies. `_id: { $ne }` drops the draft being edited: its own
+      // lines are being replaced by the merged line-up, so counting them
+      // would double them.
+      // THE TWO LIMITS HAVE DIFFERENT SCOPES, so they get one query each.
+      //
+      //   INVOICE limit - "how many of this line may EVER go back?" Every
+      //     return that is not canceled consumes it permanently. A concluded
+      //     return did not borrow those units, it spent them: the supplier
+      //     credited us for them once and must not be asked to credit them
+      //     twice. Counting drafts alone let an invoice line that received 10
+      //     be returned 10 at a time, for ever.
+      //
+      //   SHELF limit - "do we physically have them to send?" Only DRAFTS
+      //     count here. A shipped or completed return has already taken its
+      //     units off the shelf, so `Product.stock` reflects it; counting it
+      //     again would deduct the same goods twice and block a legitimate
+      //     return.
+      //
+      // Canceled returns count for neither: the goods came back.
+      //
+      // Why two queries rather than one over `{ $ne: "canceled" }` on these
+      // products: that single query grows with the entire RETURN HISTORY of
+      // these products, across every supplier and invoice. A fast-moving part
+      // returned a few units at a time can have hundreds of concluded rows,
+      // and all of them would be loaded to find the handful that mention this
+      // invoice. Each query here is instead bounded by live data:
+      //   - the invoice one by a single invoice's returns, and it needs no
+      //     product filter at all because the tally keys on invoiceItemId;
+      //   - the shelf one by the drafts open right now, which is an
+      //     operational number, not a historical one.
+      const [returnsOnThisInvoice, openDraftsForTheseProducts] =
+        await Promise.all([
+          SupplierReturn.find({
+            originalInvoice: supplierReturn.originalInvoice,
+            returnStatus: { $ne: "canceled" },
+            _id: { $ne: supplierReturn._id },
+          })
+            .select("returnStatus items.invoiceItemId items.quantity")
+            .lean()
+            .session(session),
 
-      const draftedItemsMap = new Map();
-      const draftedProductsMap = new Map();
+          SupplierReturn.find({
+            returnStatus: "draft",
+            "items.product": { $in: uniqueProductIds },
+            _id: { $ne: supplierReturn._id },
+          })
+            .select("items.product items.quantity")
+            .lean()
+            .session(session),
+        ]);
 
-      allOtherDraftsWithTheseProducts.forEach((ret) => {
-        const isForThisInvoice =
-          ret.originalInvoice.toString() ===
-          supplierReturn.originalInvoice.toString();
+      const draftedItemsMap = new Map<string, number>(); // this line, still in a draft
+      const concludedItemsMap = new Map<string, number>(); // this line, already gone back
+      const draftedProductsMap = new Map<string, number>(); // shelf, held by drafts
 
-        ret.items.forEach((item) => {
-          const prodIdStr = item.product.toString();
-          const itemIdStr = item.invoiceItemId.toString();
+      // Every row here is already scoped to this invoice, so no originalInvoice
+      // comparison is needed - only draft vs concluded.
+      returnsOnThisInvoice.forEach((ret: any) => {
+        const target =
+          ret.returnStatus === "draft" ? draftedItemsMap : concludedItemsMap;
+        (ret.items || []).forEach((item: any) => {
+          const key = String(item.invoiceItemId);
+          target.set(key, (target.get(key) || 0) + (item.quantity || 0));
+        });
+      });
 
+      // A matched document brings ALL of its lines, including ones for other
+      // products, so each line is still checked against the request.
+      openDraftsForTheseProducts.forEach((ret: any) => {
+        (ret.items || []).forEach((item: any) => {
+          const prodIdStr = String(item.product);
           if (uniqueProductIds.includes(prodIdStr)) {
             draftedProductsMap.set(
               prodIdStr,
-              (draftedProductsMap.get(prodIdStr) || 0) + item.quantity,
-            );
-          }
-          if (isForThisInvoice) {
-            draftedItemsMap.set(
-              itemIdStr,
-              (draftedItemsMap.get(itemIdStr) || 0) + item.quantity,
+              (draftedProductsMap.get(prodIdStr) || 0) + (item.quantity || 0),
             );
           }
         });
@@ -444,6 +636,26 @@ export const updateSupplierReturn = catchAsync(
           );
         }
 
+        // THE TWO IDS MUST AGREE. Nothing else cross-checks them, and a
+        // mismatch corrupts quietly in four directions at once: the invoice
+        // limit is consumed on one line while the shelf is deducted from a
+        // different product, the snapshot below stamps one product's billed
+        // cost and inbound freight onto another product's units, shipment
+        // removes stock at the wrong product's WAC, and `costingVariance`
+        // then compares a book value to a landed cost from an unrelated part.
+        // None of it throws; it just produces numbers that look plausible.
+        if (itemInInvoice.product.toString() !== prodIdStr) {
+          throw new AppError(
+            `Invoice line ${invoiceItemIdStr} did not bill ${dbProduct.name}. A return line must name the product that invoice line is for.`,
+            400,
+          );
+        }
+
+        // Freeze what the supplier billed for these units and the freight they
+        // absorbed, so the concluded return can tell a costing artifact apart
+        // from a real loss.
+        Object.assign(itemCopy, snapshotInvoiceCosts(itemInInvoice));
+
         // Accumulate quantities from the current request payload
         const currentReqItemQty =
           (currentRequestItemTally.get(invoiceItemIdStr) || 0) +
@@ -456,15 +668,31 @@ export const updateSupplierReturn = catchAsync(
         currentRequestProductTally.set(prodIdStr, currentReqProdQty);
 
         // --- CHECK 1: INVOICE LIMIT ---
+        // Received on this line, less everything already committed against it
+        // by any live return. `receivedQuantity` is deliberately NOT reduced
+        // when a return concludes - the invoice records what the supplier
+        // actually delivered, and it is the basis for `shippingAbsorbed` - so
+        // the already-returned quantity is subtracted here instead.
         const alreadyDraftedFromInvoice =
           draftedItemsMap.get(invoiceItemIdStr) || 0;
+        const alreadyReturnedFromInvoice =
+          concludedItemsMap.get(invoiceItemIdStr) || 0;
         const totalAttemptedForInvoice =
-          currentReqItemQty + alreadyDraftedFromInvoice;
+          currentReqItemQty +
+          alreadyDraftedFromInvoice +
+          alreadyReturnedFromInvoice;
         const maxReturnableAmount = Number(itemInInvoice.receivedQuantity) || 0;
 
         if (totalAttemptedForInvoice > maxReturnableAmount) {
+          const committed: string[] = [];
+          if (alreadyReturnedFromInvoice > 0)
+            committed.push(
+              `${alreadyReturnedFromInvoice} already returned on a previous return`,
+            );
+          if (alreadyDraftedFromInvoice > 0)
+            committed.push(`${alreadyDraftedFromInvoice} in another draft`);
           throw new AppError(
-            `Cannot return ${totalAttemptedForInvoice} total units. You only received ${maxReturnableAmount}, and ${alreadyDraftedFromInvoice} are currently reserved in OTHER draft returns.`,
+            `Cannot return ${currentReqItemQty} units of ${dbProduct.name} against this invoice line. Only ${maxReturnableAmount} were ever received${committed.length ? `, with ${committed.join(" and ")}` : ""}.`,
             400,
           );
         }
@@ -509,18 +737,19 @@ export const updateSupplierReturn = catchAsync(
       }
 
       supplierReturn.items = finalItems as any;
-      supplierReturn.subTotalRefund = Number(
-        formatNumberToFixed(subTotalRefund, 2),
-      );
+      supplierReturn.subTotalRefund = formatNumberToFixed(subTotalRefund, 2);
 
-      supplierReturn.returnShippingCost = Number(
-        formatNumberToFixed(returnShippingCost, 2),
+      supplierReturn.returnShippingCost = formatNumberToFixed(
+        returnShippingCost,
+        2,
       );
-      supplierReturn.totalRestockingFees = Number(
-        formatNumberToFixed(totalRestockingFees, 2),
+      supplierReturn.totalRestockingFees = formatNumberToFixed(
+        totalRestockingFees,
+        2,
       );
-      supplierReturn.grandTotalRefund = Number(
-        formatNumberToFixed(calculatedGrandTotal, 2),
+      supplierReturn.grandTotalRefund = formatNumberToFixed(
+        calculatedGrandTotal,
+        2,
       );
 
       if (refundMethod) supplierReturn.refundMethod = refundMethod;
@@ -555,42 +784,60 @@ export const updateReturnStatus = catchAsync(
       const supplierReturn = await SupplierReturn.findById(id).session(session);
       if (!supplierReturn) throw new AppError("Supplier return not found", 404);
 
-      // 🚨 THE HARD LOCKS 🚨
-      if (
-        returnStatus === "canceled" &&
-        supplierReturn.refundAmountReceived > 0
-      ) {
+      // ====================================================================
+      // THE LOCKS
+      //
+      // `returnStatus` is the PHYSICAL and COMMERCIAL life of the return -
+      // goods leaving, arriving, and the supplier accepting the claim. It says
+      // nothing about settlement: whether the cash arrived is `refundStatus`,
+      // whether the credit was spent is `creditStatus`. See
+      // ISupplierReturn.returnStatus for why the two are kept apart.
+      //
+      // So "completed" is NOT a financial lock in itself. Completing a return
+      // writes no FinancialTransaction at all; it only RECOGNISES what the
+      // supplier now owes, through the balance delta at the end of this
+      // handler. Recognition is reversible - the same delta un-recognises it,
+      // because both contribution helpers return 0 for a return that is not
+      // completed.
+      //
+      // What genuinely locks the document is money having MOVED against it:
+      // credit drawn down onto an invoice (`creditApplied`) or cash received
+      // (`refundAmountReceived`). Those wrote ledger rows, and the ledger is
+      // append-only, so the only honest way back is to reverse the row
+      // (POST /financialTransactions/:transactionId/reverse) and then step the
+      // status back.
+      // ====================================================================
+      const settledCredit = supplierReturn.creditApplied || 0;
+      const settledCash = supplierReturn.refundAmountReceived || 0;
+      const settledTotal = formatNumberToFixed(settledCredit + settledCash, 2);
+
+      const currentRank = statusRank(supplierReturn.returnStatus);
+      const targetRank = statusRank(returnStatus);
+      // Undoing the return outright, or stepping back down the line. Both
+      // un-reach a stage, so both need the same test.
+      const isUndoing =
+        returnStatus === "canceled" ||
+        (targetRank !== undefined &&
+          currentRank !== undefined &&
+          targetRank < currentRank);
+
+      if (isUndoing && settledTotal > 0) {
+        const moved = settledCash > 0 ? "received" : "spent as store credit";
         throw new AppError(
-          `Cannot cancel this return. You have already logged $${supplierReturn.refundAmountReceived} in refunds. You must void the financial transaction first to ensure an accurate audit trail.`,
+          `Cannot move this return back to '${returnStatus}': $${settledTotal} has already been ${moved} against it. Reverse that financial transaction first (POST /financialTransactions/:transactionId/reverse), then change the status.`,
           400,
         );
       }
-      //! What happens if the admin marked the supplierReturn as complete by mistake?, now the admin can't unmark it as complete.
 
-      if (
-        supplierReturn.returnStatus === "completed" &&
-        returnStatus !== "completed"
-      ) {
-        throw new AppError(
-          "A completed return is financially locked and cannot be moved backward. If a mistake was made, a new transaction must be created.",
-          400,
-        );
-      }
-
-      if (
-        returnStatus === "completed" &&
-        supplierReturn.refundMethod !== "supplier_credit"
-      )
-        throw new AppError(
-          `Supplier return wit the refund method of "supplier_credit" are the only tickets that can be marked as complete`,
-          400,
-        );
-
-      //! What if the admin made a mistake and wants to return the status back to "draft"
-      //! I think we can just cancel it and then create a new supplierReturn?
+      // Back to draft is the one step never allowed. Draft means "no goods
+      // have moved", and they have: the stock left the shelf on shipment.
+      // Cancelling is the audited way to bring them home - it restores each
+      // line at the value it left with - after which a fresh return can be
+      // raised. Reverting the field alone would leave the shelf short with
+      // nothing recording why.
       if (returnStatus === "draft" && supplierReturn.returnStatus !== "draft") {
         throw new AppError(
-          "Cannot revert a processed return back to draft status.",
+          "Cannot revert a processed return to draft: the goods have already left the shelf. Cancel this return to bring the stock back, then raise a new one.",
           400,
         );
       }
@@ -645,19 +892,54 @@ export const updateReturnStatus = catchAsync(
             (shippedSoFar.get(productKey) || 0) + item.quantity,
           );
 
-          // IMPORTANT: WAC DOES NOT CHANGE when inventory leaves!
-          // Here we are returning the product with the current weighted average cost of the product, the product we are returning might have had a different WAC than the current one is that correct?
+          // WAC DOES NOT CHANGE when inventory leaves: removing units at the
+          // average cannot move the average.
+          //
+          // And yes, these units may well have been bought at a different
+          // price than today's average — that is weighted average costing
+          // working as intended. The method deliberately gives up unit
+          // identity: every unit of a product is one pool at one average, so
+          // units leave at that average whatever invoice they arrived on.
+          // Pulling them out at the old invoice cost instead would be
+          // specific identification — a different cost formula, and not a
+          // wrong one in itself, but you may not run two formulas for one
+          // class of inventory. Sales already leave at the average; letting
+          // returns leave at their own invoice cost would mean the same five
+          // brake pads are worth 60 or 50 depending on which door they go out
+          // of, and the admin could pick which by choosing a route.
+          //
+          // What the supplier refunds (`unitRefundAmount`) may therefore
+          // differ from what the goods were worth to us. That gap is NOT a
+          // loss — it is the average having moved — so the book value is
+          // stamped on the line below and surfaces as `costingVariance`,
+          // separately from the real losses in `realReturnCost`.
           const currentWac = product.weightedAverageCost;
           const returnedValueAtCost = item.quantity * currentWac;
 
+          // Stamp what these units were worth as they left. Unrecoverable once
+          // the next purchase moves the average, and the cancel path needs it.
+          item.inventoryValueAtShipment = formatNumberToFixed(
+            returnedValueAtCost,
+            2,
+          );
+
+          // `unitCost` is the COST BASIS of the movement and
+          // `totalValueChange` is `change * unitCost`, SIGNED - the convention
+          // every other writer follows (supplier-restock +, supplier-delete -,
+          // stock-adjustment `changeAmount * previousWac`). So an outflow is
+          // negative. Writing the refund amount here instead made the two
+          // fields disagree with each other and with `change`, and summing the
+          // column - the one thing it exists for - read a return as value
+          // coming IN. What the supplier pays is a commercial fact, not a cost
+          // basis, and it is already on the return line as `unitRefundAmount`.
           stockLogs.push({
             product: product._id,
-            unitCost: formatNumberToFixed(item.unitRefundAmount, 2), // What supplier is paying us
+            unitCost: currentWac,
             previousStock: stockBefore,
             currentStock: newStockQuantity,
             previousWac: currentWac,
             currentWac: currentWac,
-            totalValueChange: formatNumberToFixed(returnedValueAtCost, 2),
+            totalValueChange: formatNumberToFixed(-returnedValueAtCost, 2),
             change: -item.quantity,
             reason: "supplier-return",
             user: user._id,
@@ -692,38 +974,68 @@ export const updateReturnStatus = catchAsync(
         }).session(session);
         const productMap = new Map(products.map((p) => [p._id.toString(), p]));
 
-        // Same reason as PHASE 1: keep a running tally so repeated products log
-        // the right before/after numbers.
-        const restoredSoFar = new Map<string, number>();
+        // Running stock AND value per product, so repeated lines for the same
+        // product build on each other instead of all reading the stored value.
+        const running = new Map<string, { stock: number; wac: number }>();
 
         for (const item of supplierReturn.items) {
           const product = productMap.get(item.product.toString());
-          //! I think the if block below is skipping the current iterration if the product isn't found, which we don't do in other controllers, in other controllers we are throwing an error if a prodcut isn't found.
-          if (!product) continue;
+          // Throw rather than skip: a missing product means the catalogue and
+          // this return disagree, and silently restoring nothing would leave
+          // the goods lost between the two.
+          if (!product) {
+            throw new AppError(
+              `Product missing from database: ${item.product}`,
+              404,
+            );
+          }
 
           const productKey = product._id.toString();
-          const stockBefore =
-            product.stock + (restoredSoFar.get(productKey) || 0);
+          const state =
+            running.get(productKey) ??
+            ({
+              stock: product.stock,
+              wac: product.weightedAverageCost,
+            } as const);
+
+          const stockBefore = state.stock;
           const newStockQuantity = stockBefore + item.quantity;
-          restoredSoFar.set(
-            productKey,
-            (restoredSoFar.get(productKey) || 0) + item.quantity,
-          );
 
-          // CRITICAL FIX: The items are just coming back. WAC remains the same.
-          const currentWac = product.weightedAverageCost;
+          // The units come home carrying the value they LEFT with, not today's
+          // average. Restoring them at the current average would invent value
+          // when the product has got dearer since (5 units out at 12 coming
+          // back at 15 would create 15 from nothing) and destroy it when it has
+          // got cheaper. The stamped figure makes the reversal exact.
+          //
+          // Fallback for a line shipped before this field existed: today's
+          // average, which is what the old code assumed throughout.
+          const valueReturning =
+            Number(item.inventoryValueAtShipment) || item.quantity * state.wac;
 
+          // Putting value back into the pool DOES move the average — this is
+          // the receive formula, with the returned goods as the incoming batch.
+          const restoredWac =
+            newStockQuantity > 0
+              ? formatNumberToFixed(
+                  (stockBefore * state.wac + valueReturning) / newStockQuantity,
+                  4,
+                )
+              : state.wac;
+
+          // Same convention: the units come back carrying the value they left
+          // with, so that value divided by the quantity IS the unit cost of
+          // this movement, and change * unitCost === totalValueChange.
           stockLogs.push({
             product: product._id,
-            unitCost: formatNumberToFixed(item.unitRefundAmount, 4),
+            unitCost: formatNumberToFixed(
+              item.quantity > 0 ? valueReturning / item.quantity : 0,
+              4,
+            ),
             previousStock: stockBefore,
             currentStock: newStockQuantity,
-            previousWac: currentWac,
-            currentWac: currentWac,
-            totalValueChange: formatNumberToFixed(
-              item.quantity * currentWac,
-              2,
-            ),
+            previousWac: state.wac,
+            currentWac: restoredWac,
+            totalValueChange: formatNumberToFixed(valueReturning, 2),
             change: item.quantity,
             reason: "supplier-return-cancellation",
             user: user._id,
@@ -737,7 +1049,16 @@ export const updateReturnStatus = catchAsync(
             id: productKey,
             change: item.quantity,
             currentStock: newStockQuantity,
+            newWeightedAverageCost: restoredWac,
           });
+
+          running.set(productKey, {
+            stock: newStockQuantity,
+            wac: restoredWac,
+          });
+
+          // The goods are back on the shelf, so nothing is out any more.
+          item.inventoryValueAtShipment = undefined;
         }
       }
 
@@ -763,10 +1084,6 @@ export const updateReturnStatus = catchAsync(
       //
       // Either way the ORIGINAL INVOICE IS NOT TOUCHED. Its grandTotal stays
       // what the supplier billed, and a paid invoice never re-opens.
-      const isCompleting =
-        returnStatus === "completed" &&
-        supplierReturn.returnStatus !== "completed";
-
       // Snapshot what this return currently contributes to the supplier,
       // BEFORE the status changes (see supplierBalance.service). A
       // supplier_credit return becomes spendable credit on completion; a
@@ -777,9 +1094,41 @@ export const updateReturnStatus = catchAsync(
       // 4. Update core document fields
       if (returnStatus) supplierReturn.returnStatus = returnStatus;
       if (notes) supplierReturn.notes = notes;
-      // Records when the credit became available, which is what orders the
-      // FIFO draw-down when it is later spent.
-      if (isCompleting) supplierReturn.completedAt = new Date();
+
+      // Stamp the status milestones. `??=` means the first time a stage is
+      // reached wins, so re-entering a status never rewrites history — which
+      // matters for completedAt, since that is what orders the FIFO draw-down
+      // when the credit is later spent.
+      //
+      // Earlier stages are backfilled because the admin may jump straight from
+      // draft to delivered or completed: the goods cannot have been accepted
+      // without having been shipped. See ISupplierReturn.shippedAt.
+      const now = new Date();
+      if (returnStatus === "canceled") {
+        supplierReturn.canceledAt ??= now;
+      } else if (activeExternalStatuses.includes(returnStatus)) {
+        supplierReturn.shippedAt ??= now;
+        if (returnStatus === "delivered" || returnStatus === "completed") {
+          supplierReturn.deliveredAt ??= now;
+        }
+        if (returnStatus === "completed") {
+          supplierReturn.completedAt ??= now;
+        }
+      }
+
+      // Stepping BACK un-reaches a stage, so its milestone has to go with it.
+      // `??=` would otherwise keep a date for something that is no longer true,
+      // and `completedAt` is the key the FIFO credit draw-down orders by - a
+      // stale one would put this return in the wrong place in the queue if it
+      // is completed again later.
+      if (isUndoing && targetRank !== undefined) {
+        if (targetRank < RETURN_STATUS_RANK.completed)
+          supplierReturn.completedAt = undefined;
+        if (targetRank < RETURN_STATUS_RANK.delivered)
+          supplierReturn.deliveredAt = undefined;
+        if (targetRank < RETURN_STATUS_RANK.shipped)
+          supplierReturn.shippedAt = undefined;
+      }
 
       // refundStatus and creditStatus are derived by the model's
       // pre("validate") hook from refundMethod / refundAmountReceived /
@@ -824,21 +1173,51 @@ export const deleteSupplierReturn = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     const { id } = req.params;
 
-    const supplierReturn = await SupplierReturn.findById(id);
+    await runTransactionWithRetry(async (session) => {
+      const supplierReturn = await SupplierReturn.findById(id).session(session);
 
-    if (!supplierReturn) {
-      throw new AppError("Supplier return not found", 404);
-    }
+      if (!supplierReturn) {
+        throw new AppError("Supplier return not found", 404);
+      }
 
-    // BUSINESS LOGIC: Only drafts can be deleted
-    if (supplierReturn.returnStatus !== "draft") {
-      throw new AppError(
-        `Cannot delete a return with status '${supplierReturn.returnStatus}'. You must cancel it instead to reverse the inventory changes.`,
-        400,
-      );
-    }
+      // BUSINESS LOGIC: Only drafts can be deleted
+      if (supplierReturn.returnStatus !== "draft") {
+        throw new AppError(
+          `Cannot delete a return with status '${supplierReturn.returnStatus}'. You must cancel it instead to reverse the inventory changes.`,
+          400,
+        );
+      }
 
-    await supplierReturn.deleteOne();
+      // Belt and braces: a draft should never carry settlement, but if one
+      // somehow does, deleting it would strand its ledger rows pointing at a
+      // document that no longer exists.
+      if (
+        (supplierReturn.refundAmountReceived || 0) > 0 ||
+        (supplierReturn.creditApplied || 0) > 0
+      ) {
+        throw new AppError(
+          `Return ${supplierReturn.returnNumber} has money recorded against it and cannot be deleted. Reverse the transaction first (POST /financialTransactions/:transactionId/reverse).`,
+          400,
+        );
+      }
+
+      // Delete CONDITIONALLY on the status, not on what was read a moment ago:
+      // the read and the delete are two round trips, and a return shipped in
+      // between would otherwise be deleted with its stock already off the shelf
+      // and no way to bring it back.
+      const deleted = await SupplierReturn.findOneAndDelete({
+        _id: supplierReturn._id,
+        returnStatus: "draft",
+        session,
+      });
+
+      if (!deleted) {
+        throw new AppError(
+          "This return stopped being a draft while it was being deleted. Reload it and cancel it instead.",
+          409,
+        );
+      }
+    });
 
     return res.status(200).json({
       message: "Supplier return deleted successfully",
@@ -861,6 +1240,23 @@ export const writeOffSupplierReturnBalance = catchAsync(
 
       // Cash we were waiting on, before writing the shortfall off.
       const pendingBefore = returnPendingRefundContribution(supplierReturn);
+
+      // Only a COMPLETED return can be written off. Before the supplier
+      // accepts the claim they owe nothing, so there is no shortfall to give
+      // up: `returnPendingRefundContribution` is 0 on both sides of the
+      // write-off, meaning the balance delta is 0 while a `write_off` expense
+      // row books a loss on an obligation that was never recognised. It also
+      // left the document stuck - `refundAmountReceived` goes above 0, which
+      // is exactly what `updateReturnStatus` refuses to step back or cancel
+      // past, so a draft written off by mistake could neither be completed
+      // nor abandoned. If the goods are back with the supplier and the claim
+      // is agreed, complete it first; if the claim died, cancel it.
+      if (supplierReturn.returnStatus !== "completed") {
+        throw new AppError(
+          `Cannot write off a return with status '${supplierReturn.returnStatus}'. A write-off gives up a shortfall the supplier owes, and they owe nothing until the return is completed.`,
+          400,
+        );
+      }
 
       // Write-offs close a CASH refund that came up a few cents short. A
       // supplier_credit return has no pending cash to write off; its

@@ -9,8 +9,12 @@ export const STOCK_CHANGE_REASON = [
   "supplier-return",
   "supplier-return-cancellation",
   "supplier-delete",
+  // The whole invoice was voided, so everything it put on the shelf comes
+  // back off. Distinct from "manual-correction" (the admin fixing a
+  // mistyped received quantity on a live document) and from
+  // "supplier-delete" (the invoice record itself being removed).
+  "invoice-canceled",
   "supplier-pending",
-  "service-sale",
   "retail-sale",
   "adjustment",
   "stock-adjustment",
@@ -41,7 +45,7 @@ export const REFERENCE_TYPE_VALUES = Object.values(MODEL_NAMES);
 // export const REFERENCE_TYPE_VALUES: ReferenceType[] = [
 //   "supplierInvoices",
 //   "services",
-// ]; // ! Those the actual names of the collections in the database.
+// ]; // ! These are the actual names of the collections in the database.
 export interface IStockLog extends Document {
   product: mongoose.Types.ObjectId;
   change: number;
@@ -108,6 +112,24 @@ const StockLogSchema = new Schema<IStockLog>(
   },
   { timestamps: true },
 );
+
+// StockLog is the highest-volume collection in the system and had no indexes
+// at all, so every one of these was a full scan that grows forever.
+//
+// 1. isStockTouched() - "has anything consumed this product since <date>?" -
+//    runs on every retroactive edit path (invoice edit, item edit, cost
+//    adjustment, freight correction, delete), once PER LINE, inside a write
+//    transaction. Equality on product + isDeleted, then a range on createdAt,
+//    which is exactly this key order; `reason` and `change` stay as in-memory
+//    filters because neither is selective.
+StockLogSchema.index({ product: 1, isDeleted: 1, createdAt: -1 });
+
+// 2. The movement history of one product (the product detail page).
+StockLogSchema.index({ product: 1, createdAt: -1 });
+
+// 3. "What stock moved because of this document?" - the audit trail from an
+//    invoice, return or adjustment back to the units it moved.
+StockLogSchema.index({ referenceType: 1, referenceId: 1 });
 
 const StockLogs = mongoose.model<IStockLog>("StockLog", StockLogSchema);
 

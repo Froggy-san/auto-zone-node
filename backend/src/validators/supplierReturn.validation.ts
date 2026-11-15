@@ -39,10 +39,11 @@ export const updateSupplierReturnItemSchema = supplierReturnItemSchema.extend({
 
 export const createSupplierReturnSchema = z.object({
   body: z.object({
-    supplier: objectIdSchema.min(1, {
-      message:
-        "A valid supplier ID is required to associate this return with a supplier.",
-    }),
+    // NOTE: no `supplier`. The invoice already names who billed these goods,
+    // so the server reads it from there. Accepting it from the client only
+    // created a second source of truth to disagree with and a mismatch error
+    // to return; there is no case where the refund is owed by anyone other
+    // than the supplier on the original invoice.
     originalInvoice: objectIdSchema.min(1, {
       message: "A valid original invoice ID is required.",
     }),
@@ -105,7 +106,6 @@ export const updateReturnStatusSchema = z.object({
   params: z.object({
     id: objectIdSchema,
   }),
-  // Admin shouldn't be allowed to update the returnStatus to completed, because that should only be done inside the financialTransaction that settles the return.
   body: z.object({
     returnStatus: z.enum(SUPPLIER_RETURN_STATUSES),
     notes: z.string().optional(),

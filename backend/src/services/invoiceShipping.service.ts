@@ -70,6 +70,21 @@ export const baseUnitCost = (line: FreightLine): number => {
   return cost - discount + tax;
 };
 
+/**
+ * Lines that still hold a share of the freight pool.
+ *
+ * CAUTION: nothing in the codebase sets `IInvoiceItem.isReturned`, so today
+ * this is an identity filter. That is deliberate, and it must NOT be wired up
+ * to supplier returns. Goods coming back do not refund the freight that
+ * brought them in: it was genuinely spent, and the units genuinely arrived and
+ * absorbed it. Dropping such a line here would re-spread its freight over the
+ * other lines at the next bill correction, moving their WAC because something
+ * happened to a different product.
+ *
+ * "Nothing more is coming" is `isShortClosed`, which `openQuantity` handles,
+ * and a return's own cost consequences are decomposed on the SupplierReturn
+ * (see `unrecoveredInboundFreight`).
+ */
 const activeLines = (items: FreightLine[]) =>
   items.filter((i) => !i.isReturned);
 

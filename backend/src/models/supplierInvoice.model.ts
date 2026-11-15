@@ -1,6 +1,7 @@
 import mongoose, { Schema, Document } from "mongoose";
 import { Counter } from "./counter.model";
 import { unallocatedFreight } from "../services/invoiceShipping.service";
+import { MODEL_NAMES } from "../@types/modelNames";
 
 export const SUPPLIER_INVOICE_STATUS = [
   "draft",
@@ -8,12 +9,28 @@ export const SUPPLIER_INVOICE_STATUS = [
   "approved",
   "canceled",
 ] as const;
+/**
+ * Does the money owed on THIS invoice match what has been paid on it? That is
+ * the whole question, and `determinePaymentStatus` is the only writer.
+ *
+ * There is deliberately no "refunded" / "partially_refunded" here, although
+ * one might expect it. Goods going back do not un-pay an invoice: the invoice
+ * was billed and settled, and the refund is a separate obligation recorded on
+ * the `SupplierReturn` (`refundStatus` / `creditStatus`) or on a
+ * `DebitCreditNote`. Stamping "refunded" on the invoice would claim the
+ * supplier gave back what they charged for it, which is a different fact and
+ * one already recorded elsewhere - two sources of truth for one event.
+ *
+ * An overpayment being handed back is not a case for it either: that lowers
+ * `amountPaid`, and this function then reads "paid" again on its own.
+ *
+ * Both values were in this enum and unreachable - nothing ever produced them -
+ * so no stored document can hold one.
+ */
 export const SUPPLIER_PAYMENT_STATUS_VALUES = [
   "paid",
   "partially_paid",
   "unpaid",
-  "refunded",
-  "partially_refunded",
   "overpaid",
 ] as const;
 
@@ -70,9 +87,28 @@ export interface IInvoiceItem {
   /** Units written off when the line was short-closed (ordered - received). */
   shortClosedQuantity?: number;
   shortClosedAt?: Date;
+  /**
+   * The credit note raised by the short-close. Stored so reopening can find
+   * the right note: a line may carry several notes over its life (a cost
+   * adjustment as well as a short-close), and matching one by shape would be
+   * guesswork.
+   */
+  shortCloseNoteId?: mongoose.Types.ObjectId;
   originalRetailPriceBaseline?: number;
   newRetailPrice?: number;
   newSalePrice?: number;
+  /**
+   * UNUSED - no code path sets this, and a supplier return deliberately does
+   * not. An invoice line records what the supplier billed and what physically
+   * arrived; goods leaving again later is a `SupplierReturn`, a separate
+   * document, and `receivedQuantity` is never reduced to reflect it (it is the
+   * basis for `shippingAbsorbed` and for the return quantity limit, which
+   * subtracts already-returned quantities instead).
+   *
+   * Before setting it, read `activeLines()` in invoiceShipping.service.ts:
+   * this flag takes the line out of the freight pool, which would re-spread
+   * its freight onto other lines at the next bill correction.
+   */
   isReturned: boolean;
   expiresAt?: Date; // Made optional since not all parts have expiry
   createdAt: Date;
@@ -140,6 +176,10 @@ const invoiceItemSchema = new Schema(
     isShortClosed: { type: Boolean, default: false },
     shortClosedQuantity: { type: Number, default: 0, min: 0 },
     shortClosedAt: { type: Date },
+    shortCloseNoteId: {
+      type: Schema.Types.ObjectId,
+      ref: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+    },
     isReturned: { type: Boolean, default: false },
     expiresAt: { type: Date },
     note: String,

@@ -14,14 +14,24 @@ import {
  * `refunded_in_cash` is for a credit note the supplier paid back in cash
  * instead of letting us spend it.
  *
+ * `voided` is for a note RAISED IN ERROR - the event it describes never
+ * happened. It is terminal, excluded from every balance, and the note is kept
+ * rather than deleted because `noteNumber` comes from a counter: deleting one
+ * leaves a gap in a numbered sequence issued against a supplier, which is
+ * precisely what an audit looks for. A voided note says "this number exists,
+ * and it is void". Only a note with nothing settled against it can be voided;
+ * a note that was acted on is corrected by raising another against it.
+ *
  * Status is DERIVED from `amountSettled` in the pre("validate") hook — never
- * set it by hand; bump `amountSettled` and save.
+ * set it by hand; bump `amountSettled` and save. The two terminal statuses are
+ * the exception and are set explicitly.
  */
 export const NOTE_SETTLEMENT_STATUSES = [
   "open",
   "partially_settled",
   "settled",
   "refunded_in_cash",
+  "voided",
 ] as const;
 export type NoteSettlementStatus = (typeof NOTE_SETTLEMENT_STATUSES)[number];
 
@@ -185,8 +195,9 @@ debitCreditNoteSchema.pre("validate", async function () {
   }
 
   // 1. Settlement status is derived, never set by hand.
-  //    `refunded_in_cash` is terminal and set explicitly, so leave it alone.
-  if (this.status !== "refunded_in_cash") {
+  //    `refunded_in_cash` and `voided` are terminal and set explicitly, so
+  //    leave them alone - re-deriving would reopen a note that is finished.
+  if (this.status !== "refunded_in_cash" && this.status !== "voided") {
     const settled = this.amountSettled || 0;
 
     if (settled - this.totalAmount > 0.01) {

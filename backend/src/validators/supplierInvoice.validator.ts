@@ -171,6 +171,17 @@ export const shortCloseSupplierItemSchema = z.object({
   }),
 });
 
+/**
+ * Undo a short-close raised in error. No body: this is not a correction of an
+ * amount, it is a statement that the event never happened.
+ */
+export const reopenShortClosedItemSchema = z.object({
+  params: z.object({ invoiceId: objectIdSchema, itemId: objectIdSchema }),
+  body: z.object({
+    notes: z.string().trim().max(500).optional(),
+  }),
+});
+
 export const AdjustSupplierItemCostSchema = z.object({
   params: z.object({ invoiceId: objectIdSchema, itemId: objectIdSchema }),
 
@@ -205,4 +216,8 @@ export type AdjustSupplierItemCostInput = z.infer<
 
 export type ShortCloseSupplierItemInput = z.infer<
   typeof shortCloseSupplierItemSchema
+>["body"];
+
+export type ReopenShortClosedItemInput = z.infer<
+  typeof reopenShortClosedItemSchema
 >["body"];

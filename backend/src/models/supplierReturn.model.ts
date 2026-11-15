@@ -105,6 +105,63 @@ export interface ISupplierReturnItem {
   lineRestockingFee: number; // If the supplier charges a fee specifically for this item
   netLineRefund: number; // (quantity * unitRefundAmount) - lineRestockingFee
   reason: SupplierReturnReason;
+  /**
+   * What these units were worth in OUR books when they physically left the
+   * shelf: `quantity x weightedAverageCost at that moment`. Stamped when the
+   * return is shipped, cleared if it is cancelled and the goods come back.
+   *
+   * Stored, not derived, because it cannot be recomputed: the WAC at shipment
+   * is gone as soon as the next purchase of that product lands. It is used for
+   * two things:
+   *   - the cancel path restores the units carrying the value they LEFT with,
+   *     instead of today's average, which would invent or destroy value;
+   *   - `costingVariance` on the return, which is this value against what the
+   *     supplier billed — a costing artifact, kept apart from the real losses
+   *     in `realReturnCost`.
+   *
+   * Note what it is NOT: the price the supplier refunds. That is
+   * `unitRefundAmount`, and the two differ whenever the product has been
+   * re-bought at another price since the original invoice. Under weighted
+   * average costing units always leave at the current average, so that
+   * difference is a real result, not an error to be corrected.
+   */
+  inventoryValueAtShipment?: number;
+  /**
+   * What the SUPPLIER originally charged for one of these units on the
+   * invoice: base cost - discount + tax, freight excluded. Snapshotted while
+   * the return is a draft.
+   *
+   * One of the four points the return straddles, which together make the
+   * result decomposable:
+   *
+   *   inventoryValueAtShipment                     worth to US    (WAC, landed)
+   *   billedUnitCost + inboundFreightPerUnit       cost to LAND these units
+   *   billedUnitCostAtReturn                       the supplier's goods charge
+   *   unitRefundAmount                             what they give back
+   *
+   * Each gap is one cause, and they sum to the whole drop:
+   *   1 -> 2  `costingVariance`             the average moved. NOT a loss.
+   *   2 -> 3  `unrecoveredInboundFreight`   freight in, never refunded. A loss.
+   *   3 -> 4  `refundShortfall`             the supplier kept cash. A loss.
+   *
+   * Measure the result against the refund alone and all three collapse into
+   * one unexplainable number. Skip point 2 and the freight hides inside the
+   * variance, which then reads non-zero on a product whose price never moved.
+   */
+  billedUnitCostAtReturn?: number;
+  /**
+   * Inbound freight one of these units absorbed when it was received
+   * (`invoiceItem.shippingAbsorbed / receivedQuantity`). Snapshotted with
+   * `billedUnitCostAtReturn`.
+   *
+   * It is capitalized into the unit's cost on the way in, but a supplier
+   * refunds goods, never the freight you paid to have them delivered. So when
+   * the unit goes back this money is simply gone - see
+   * `unrecoveredInboundFreight`. It is held per-unit rather than as a total
+   * because a line can be received in batches at different freight rates, and
+   * the rate at receipt is what these particular units carried.
+   */
+  inboundFreightPerUnitAtReturn?: number;
 }
 
 export interface ISupplierReturn extends Document {
@@ -130,6 +187,29 @@ export interface ISupplierReturn extends Document {
   totalRestockingFees: number;
   /** Virtual: Σ items[].lineRestockingFee, already inside subTotalRefund. */
   readonly totalLineRestockingFees: number;
+  /** Virtual: Σ items[].inventoryValueAtShipment — book value of goods that left. */
+  readonly returnedInventoryValue: number;
+  /** Virtual: Σ quantity × billedUnitCostAtReturn — what the supplier charged. */
+  readonly billedValueReturned: number;
+  /**
+   * Virtual: billedValueReturned + unrecoveredInboundFreight — what these
+   * units cost to LAND on the shelf, and therefore what they entered the WAC
+   * pool at. The basis `costingVariance` measures against.
+   */
+  readonly landedValueReturned: number;
+  /** Virtual: Σ quantity × unitRefundAmount — gross refund agreed, before fees. */
+  readonly grossRefundAgreed: number;
+  /**
+   * Virtual: returnedInventoryValue − landedValueReturned; null before
+   * shipment. A measurement artifact of weighted average costing, NOT a loss.
+   */
+  readonly costingVariance: number | null;
+  /** Virtual: billedValueReturned − grossRefundAgreed. A real loss (signed). */
+  readonly refundShortfall: number;
+  /** Virtual: Σ quantity × inboundFreightPerUnitAtReturn. A real loss. */
+  readonly unrecoveredInboundFreight: number;
+  /** Virtual: the sum of the real losses only — the variance is excluded. */
+  readonly realReturnCost: number;
   grandTotalRefund: number; // subTotalRefund - returnShippingCost - totalRestockingFees
   /** CASH-LIKE returns only: money the supplier has actually paid back (incl. write-offs). */
   refundAmountReceived: number;
@@ -138,13 +218,61 @@ export interface ISupplierReturn extends Document {
   /** Virtual: grandTotalRefund − creditApplied (supplier_credit only, else undefined). */
   readonly remainingCredit?: number;
 
-  /** When the supplier accepted the return. For supplier_credit returns this is when the credit was granted (FIFO order). */
-  completedAt?: Date;
+  /**
+   * STATUS MILESTONES. When the return first reached each stage.
+   *
+   * The admin may jump straight from draft to delivered or completed, so a
+   * skipped stage is BACKFILLED with the same timestamp: a return cannot be
+   * completed without having been shipped and delivered, and leaving the
+   * earlier dates empty would break any "days in transit" reporting. The
+   * precision is therefore only as good as how promptly the admin moves the
+   * document — which is also true of the status itself.
+   *
+   * Each is stamped once; re-entering a status never overwrites it.
+   */
   shippedAt?: Date;
   deliveredAt?: Date;
+  /** When the supplier accepted the return. For supplier_credit returns this is when the credit was granted (FIFO order). */
+  completedAt?: Date;
   canceledAt?: Date;
 
   // Statuses
+  /**
+   * THE PHYSICAL AND COMMERCIAL LIFE OF THE RETURN - never the money.
+   *
+   *   draft      being prepared; nothing has moved
+   *   shipped    the goods have left our shelf
+   *   delivered  the goods have reached the supplier
+   *   completed  the supplier has ACCEPTED the claim; what they owe is now
+   *              certain, so it is recognised on their balance
+   *   canceled   the whole thing is undone and the goods are back
+   *
+   * Settlement is deliberately a SEPARATE axis, tracked by `refundStatus`
+   * (cash arriving) or `creditStatus` (credit being spent). Three reasons the
+   * two are not merged into one field:
+   *
+   *   1. One field cannot express the state returns actually sit in for weeks:
+   *      goods delivered and accepted, money not yet paid. That is "concluded"
+   *      on one axis and "pending" on the other, simultaneously.
+   *   2. `SupplierInvoice` already works this way - `status` (paperwork),
+   *      `fulfillmentStatus` (goods) and `paymentStatus` (money) are three
+   *      independent fields. A return conflating two of them would be the odd
+   *      one out, and would duplicate trackers that already exist here.
+   *   3. Querying stays honest: "what am I still owed?" is `refundStatus` /
+   *      `creditStatus`, not a scan of this field.
+   *
+   * So nothing outside `updateReturnStatus` ever writes this. Receiving a
+   * refund or spending the last of the credit moves the OTHER status and
+   * leaves this one alone: the goods were already accepted, and being paid
+   * does not make that more true.
+   *
+   * `completed` is the recognition point, not a lock. Reaching it writes no
+   * FinancialTransaction - it only makes the supplier's obligation certain
+   * enough to put on their balance, which is reversible by stepping back.
+   * What cannot be stepped back over is money that has MOVED
+   * (`creditApplied` / `refundAmountReceived`), because that wrote ledger rows
+   * and the ledger is append-only: reverse the row first.
+   */
   returnStatus: SupplierReturnStatus;
   refundStatus: SupplierRefundStatus;
   refundMethod: SupplierRefundMethod;
@@ -186,6 +314,12 @@ const supplierReturnItemSchema = new Schema<ISupplierReturnItem>({
     type: Number,
     required: true,
   },
+  // See ISupplierReturnItem.inventoryValueAtShipment. Server-managed only.
+  inventoryValueAtShipment: { type: Number, min: 0 },
+  // See ISupplierReturnItem.billedUnitCostAtReturn. Server-managed only.
+  billedUnitCostAtReturn: { type: Number, min: 0 },
+  // See ISupplierReturnItem.inboundFreightPerUnitAtReturn. Server-managed only.
+  inboundFreightPerUnitAtReturn: { type: Number, min: 0 },
   reason: {
     type: String,
     enum: SUPPLIER_RETURN_REASONS,
@@ -228,7 +362,13 @@ const supplierReturnSchema = new Schema<ISupplierReturn>(
       default: 0,
     },
 
+    // Status milestones — see ISupplierReturn.shippedAt. All four must be here:
+    // a path declared on the interface but missing from the schema is silently
+    // dropped by strict mode.
+    shippedAt: { type: Date },
+    deliveredAt: { type: Date },
     completedAt: { type: Date },
+    canceledAt: { type: Date },
 
     // Enums
     returnStatus: {
@@ -269,6 +409,194 @@ const supplierReturnSchema = new Schema<ISupplierReturn>(
 );
 
 //  Virtual for Remaining Credit
+
+// What the returned goods were worth in our books when they shipped. Zero
+// until the goods actually leave, and back to zero if a cancellation brings
+// them home.
+supplierReturnSchema.virtual("returnedInventoryValue").get(function (
+  this: ISupplierReturn,
+) {
+  const total = (this.items || []).reduce(
+    (sum, item) => sum + (Number(item.inventoryValueAtShipment) || 0),
+    0,
+  );
+  return Number(total.toFixed(2));
+});
+
+// What the supplier originally charged for the goods going back, freight
+// excluded. The reference point between our book value and the refund.
+supplierReturnSchema.virtual("billedValueReturned").get(function (
+  this: ISupplierReturn,
+) {
+  const total = (this.items || []).reduce(
+    (sum, item) =>
+      sum +
+      (Number(item.quantity) || 0) * (Number(item.billedUnitCostAtReturn) || 0),
+    0,
+  );
+  return Number(total.toFixed(2));
+});
+
+// The gross refund agreed, BEFORE any fee. The fees are accounted for
+// separately in realReturnCost, so taking grandTotalRefund here instead would
+// count them twice.
+supplierReturnSchema.virtual("grossRefundAgreed").get(function (
+  this: ISupplierReturn,
+) {
+  const total = (this.items || []).reduce(
+    (sum, item) =>
+      sum + (Number(item.quantity) || 0) * (Number(item.unitRefundAmount) || 0),
+    0,
+  );
+  return Number(total.toFixed(2));
+});
+
+/**
+ * What these units cost to LAND on the shelf: the supplier's goods charge plus
+ * the inbound freight they absorbed.
+ *
+ * This, not `billedValueReturned`, is what they entered the WAC pool at —
+ * receipts move WAC by `receivedLineValue()`, which is base cost times
+ * quantity PLUS `shippingAbsorbed`. So this is the only basis a book value can
+ * honestly be compared against; comparing WAC against the goods charge alone
+ * measures landed against unlanded and silently folds the freight into what is
+ * supposed to be a pure price-drift figure.
+ */
+supplierReturnSchema.virtual("landedValueReturned").get(function (
+  this: ISupplierReturn,
+) {
+  return Number(
+    (this.billedValueReturned + this.unrecoveredInboundFreight).toFixed(2),
+  );
+});
+
+/**
+ * THE COSTING VARIANCE — and why it is not a loss.
+ *
+ *   costingVariance = what the goods were worth to us   (WAC, landed)
+ *                   - what THESE units cost to land     (landed)
+ *
+ * Like against like: both sides include freight, so what is left is purely the
+ * average having moved between the purchase and the return.
+ *
+ * Buy 10 at 10 + 1.50 freight (landed 11.50), later 10 at 14 + 1.50 (landed
+ * 15.50), and the pool averages 13.50. Send 5 of the first batch back and 67.50
+ * of asset leaves although those units landed at 57.50. The 10 difference is
+ * exactly 5 x (13.50 - 11.50): the drift, surfacing because the goods left. It
+ * is not money anyone kept and nobody did anything wrong.
+ *
+ *   negative -> the product has got CHEAPER since; the units left carrying
+ *               less than they landed at
+ *   positive -> the product has got DEARER since; the units left carrying more
+ *
+ * It is zero whenever the product has not been re-bought at a different price,
+ * which is the test that the basis is right. Measured against the goods charge
+ * instead it would read 17.50 here and 7.50 on a product whose price never
+ * moved at all — the inbound freight masquerading as price drift, and
+ * double-reported, since the freight is already a term of its own in
+ * `realReturnCost`.
+ *
+ * A persistently large figure says something real but different: purchase
+ * prices are moving fast, or returns are concentrated in lines bought at an
+ * unrepresentative price. Read it as a costing diagnostic, never as a cost.
+ *
+ * Null until the goods have shipped — before that nothing has left the pool,
+ * so there is no book value to compare.
+ */
+supplierReturnSchema.virtual("costingVariance").get(function (
+  this: ISupplierReturn,
+) {
+  const bookValue = this.returnedInventoryValue;
+  if (!bookValue) return null;
+  return Number((bookValue - this.landedValueReturned).toFixed(2));
+});
+
+/**
+ * THE REFUND SHORTFALL — this one IS a loss.
+ *
+ *   refundShortfall = what the supplier charged - what they agreed to give back
+ *
+ * Billed at 10, refunding 9, so 1 a unit stays in their pocket. Unlike the
+ * costing variance this is a negotiated outcome, it is cash, and it is worth
+ * holding a supplier to account for. Signed: a negative figure means the
+ * supplier is refunding MORE than they charged, which happens when a price
+ * rise is honoured on a replacement.
+ *
+ * Available as soon as the return is drafted — no shipment needed, since both
+ * sides of it are agreed numbers rather than book values.
+ */
+supplierReturnSchema.virtual("refundShortfall").get(function (
+  this: ISupplierReturn,
+) {
+  // A canceled return gave nothing back and kept nothing: the agreed refund
+  // never happened, so reporting its shortfall as a loss would invent one.
+  if (this.returnStatus === "canceled") return 0;
+  return Number(
+    (this.billedValueReturned - this.grossRefundAgreed).toFixed(2),
+  );
+});
+
+/**
+ * Inbound freight on the units going back. A real, unrecoverable loss: it was
+ * capitalized into their cost when they arrived, but a supplier refunds goods,
+ * not the cost of having had them delivered. Pay freight on a part that turns
+ * out to be defective and that freight is simply spent.
+ */
+supplierReturnSchema.virtual("unrecoveredInboundFreight").get(function (
+  this: ISupplierReturn,
+) {
+  const total = (this.items || []).reduce(
+    (sum, item) =>
+      sum +
+      (Number(item.quantity) || 0) *
+        (Number(item.inboundFreightPerUnitAtReturn) || 0),
+    0,
+  );
+  return Number(total.toFixed(2));
+});
+
+/**
+ * WHAT THIS RETURN ACTUALLY COST THE BUSINESS.
+ *
+ *   realReturnCost = refundShortfall            (supplier kept it)
+ *                  + unrecoveredInboundFreight  (freight in, spent)
+ *                  + totalLineRestockingFees    (per-line penalties)
+ *                  + totalRestockingFees        (return-level penalty)
+ *                  + returnShippingCost         (freight out)
+ *
+ * Deliberately EXCLUDES costingVariance. Every term here is money that left
+ * the business or never came back; the variance is an artifact of the costing
+ * method and adding it would make a return of goods bought cheaply look like a
+ * disaster and one bought dearly look like a win. This is the number for "are
+ * our returns expensive?"; costingVariance answers a different question.
+ *
+ * Note it is not `returnedInventoryValue − grandTotalRefund`. That difference
+ * is everything mixed together, which is exactly what this replaces. The three
+ * terms do account for it exactly, though, which is the proof none of them
+ * overlaps and nothing is missing:
+ *
+ *   returnedInventoryValue − grossRefundAgreed
+ *     = costingVariance + unrecoveredInboundFreight + refundShortfall
+ *
+ * One artifact term, two loss terms. This figure is the loss terms only.
+ */
+supplierReturnSchema.virtual("realReturnCost").get(function (
+  this: ISupplierReturn,
+) {
+  // Canceled: the goods came back at the value they left with and no refund
+  // was taken, so there is nothing to charge the business for. The one thing
+  // that may really have been spent is outbound freight on a shipment that
+  // was later recalled — rare enough, and still recorded in
+  // `returnShippingCost`, that it is not worth muddying this figure for.
+  if (this.returnStatus === "canceled") return 0;
+  const total =
+    this.refundShortfall +
+    this.unrecoveredInboundFreight +
+    this.totalLineRestockingFees +
+    (Number(this.totalRestockingFees) || 0) +
+    (Number(this.returnShippingCost) || 0);
+  return Number(total.toFixed(2));
+});
 
 // Roll-up of the per-line fees, derived so it can never disagree with the
 // items. Note these are ALREADY deducted inside subTotalRefund; this is for
@@ -358,6 +686,24 @@ supplierReturnSchema.index({
   creditStatus: 1,
   grandTotalRefund: 1,
   creditApplied: 1,
+});
+
+// Serves the INVOICE return limit in createSupplierReturn /
+// updateSupplierReturn: every non-canceled return against one invoice. The
+// trailing item fields let the quantity tally be read straight from the index.
+supplierReturnSchema.index({
+  originalInvoice: 1,
+  returnStatus: 1,
+  "items.invoiceItemId": 1,
+  "items.quantity": 1,
+});
+
+// Serves the SHELF return limit: units held by returns still in draft, across
+// every invoice, for the products in the request.
+supplierReturnSchema.index({
+  returnStatus: 1,
+  "items.product": 1,
+  "items.quantity": 1,
 });
 
 // supplierReturnSchema.pre("findOneAndDelete", async function (next:NextFunction) {})
