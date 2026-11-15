@@ -3050,25 +3050,30 @@ export const updateSupplierItem = catchAsync(
 
           if (changeInStock < 0) stockReason = "manual-correction";
 
-          // 4. Setup product cache & global shipping recalculations
-          const productIds = Array.from(
-            new Set(supplierInvoice.items.map((i) => i.product.toString())),
-          );
-          const dbProducts = await Product.find({
-            _id: { $in: productIds },
-          }).session(session);
-
-          if (dbProducts.length !== productIds.length) {
-            throw new AppError(
-              "Associated catalog metrics are missing or mismatched",
-              404,
-            );
-          }
-
-          const productMap = new Map(
-            dbProducts.map((p) => [p._id.toString(), p]),
-          );
-          const dbProduct = productMap.get(itemBeingUpdated.product.toString());
+          // 4. The ONE product this edit can touch.
+          //
+          // Only the line being edited moves stock, and a product's WAC is a
+          // POOLED figure - total value over total units - so moving this
+          // line's contribution by `receivedValueDelta` moves the pool by
+          // exactly that, whatever the invoice's other lines contributed and
+          // in whatever order they did it. Patching the delta therefore lands
+          // on the same number a full re-run of `createSupplierInvoice`
+          // would: 10 units at 40, plus a line of 5 at 45, plus a line of 12
+          // at 30 gives 36.4815, and correcting that first line to 40 gives
+          // 35.5556 by either route (960/27). The sequential walk is
+          // order-dependent in its INTERMEDIATE values only; the result is a
+          // sum, and addition commutes.
+          //
+          // That equivalence holds only while nothing LEFT the shelf between
+          // the receipts. With a sale in between, the COGS already posted on
+          // the units that went was computed at the old average and no WAC
+          // patch can reach it - which is exactly what the `isStockTouched`
+          // check above refuses, and what `adjustSupplierItemCost` handles
+          // properly by splitting the variance into `inventoryVariance` and
+          // `cogsVariance`.
+          const dbProduct = await Product.findById(
+            itemBeingUpdated.product,
+          ).session(session);
           if (!dbProduct)
             throw new AppError("Database master catalog asset dropped", 404);
 
@@ -3091,237 +3096,201 @@ export const updateSupplierItem = catchAsync(
             itemBeingUpdated.shippingAbsorbed = 0;
           }
 
-          const productsUpdate: any[] = [];
           const stockLogs: any[] = [];
           // let calcSubTotal = 0,
           //   calcDiscount = 0,
           //   calcTax = 0,
           //   calcGrand = 0;
 
-          // 5. Loop Map Calculations
-          const finalItems = supplierInvoice.items.map((i) => {
-            const isSameItemBeingUpdated = i._id.toString() === itemId;
+          // 5. Apply the edit - to this line, and to this line only.
+          //
+          // The other lines are deliberately untouched. Frozen freight means
+          // editing one line cannot re-price goods that already arrived on
+          // another, and their `netLineTotal` cannot have moved either, so a
+          // walk over the whole array had nothing to do on any of them. What
+          // it did instead was push one `Product` write per line setting
+          // `stock`, `weightedAverageCost` and `isAvailable` back to the
+          // values they already held - and when the same product appeared on
+          // two lines, the stale write only lost to the real one because
+          // `bulkWrite` happens to be ordered. One line, one product, one
+          // write.
 
-            // If it's returned and NOT the item we are updating, skip it entirely
-            if (i.isReturned && !isSameItemBeingUpdated) return i;
+          // What the supplier billed for this line: base cost only. Freight
+          // lives on shippingAbsorbed; see invoiceShipping.service.ts.
+          itemBeingUpdated.netLineTotal = lineNetTotal(itemBeingUpdated);
+          const newLineReceivedTotal = receivedLineValue(itemBeingUpdated);
 
-            const dbP = productMap.get(i.product.toString());
-            if (!dbP)
-              throw new AppError(
-                "One of the bought products doesn't exist",
-                404,
-              );
+          // --- WAC & Stock Math ---
+          const finalStockPool = dbProduct.stock + changeInStock;
 
-            // What the supplier billed for this line: base cost only. Freight
-            // lives on shippingAbsorbed; see invoiceShipping.service.ts.
-            i.netLineTotal = lineNetTotal(i);
-            const newLineReceivedTotal = receivedLineValue(i);
-
-            // Only aggregate financial totals for active items
-            // if (!i.isReturned) {
-            //   calcSubTotal += itemCostPerUnit * itemOrderedQty;
-            //   calcDiscount += itemDiscPerUnit * itemOrderedQty;
-            //   calcTax += itemTaxPerUnit * itemOrderedQty;
-            //   calcGrand += i.netLineTotal;
-            // }
-
-            // --- WAC & Stock Math ---
-            let updatedWac = dbP.weightedAverageCost;
-            const finalStockPool = isSameItemBeingUpdated
-              ? dbP.stock + changeInStock
-              : dbP.stock;
-
-            if (finalStockPool < 0) {
-              throw new AppError(
-                `Cannot process update: Stock for product ${dbP._id} would become negative.`,
-                400,
-              );
-            }
-
-            if (isSameItemBeingUpdated) {
-              // Because of the Financial Barrier above, we know for a fact
-              // that if receivedValueDelta changed, stock was untouched.
-              const receivedValueDelta =
-                newLineReceivedTotal - oldLineReceivedTotal;
-
-              updatedWac =
-                finalStockPool > 0
-                  ? (dbP.weightedAverageCost * dbP.stock + receivedValueDelta) /
-                    finalStockPool
-                  : dbP.weightedAverageCost; // NEVER set to 0
-
-              if (changeInStock !== 0 || receivedValueDelta !== 0) {
-                // RECEIVING UNITS AND RE-PRICING THE LINE ARE TWO ECONOMIC
-                // EVENTS, and nothing here stops the admin doing both in one
-                // request: the financial barrier above only blocks a cost
-                // edit once money has moved or the stock has been consumed,
-                // so on an unpaid, untouched invoice `costPriceBeforeTax` and
-                // `receivedQuantity` can change together.
-                //
-                // When they do, `receivedValueDelta` mixes the new units
-                // arriving at the NEW cost with the re-pricing of the units
-                // already on the shelf. Dividing that blend by the arriving
-                // quantity reports a per-unit cost no unit ever had - the
-                // same fault `updateSupplierInvoice` had for a freight
-                // correction made alongside a receipt.
-                //
-                // Splitting it is exact, and the two terms sum back to
-                // `receivedValueDelta`:
-                //
-                //   movement    = newBase * changeInStock + freight delta
-                //   revaluation = oldReceivedQty * (newBase - oldBase)
-                //
-                // ALL of this line's freight delta belongs to the movement,
-                // because `updateSupplierItem` never re-stamps freight on
-                // units already received - arrivals absorb at the current
-                // rate, departures release exactly what they froze, and
-                // re-rating the shelf is a bill correction, which lives in
-                // `updateSupplierInvoice`.
-                const newBasePerUnit = baseUnitCost(i);
-                const newFreightAbsorbed = Number(i.shippingAbsorbed) || 0;
-
-                const movementValue =
-                  newBasePerUnit * changeInStock +
-                  (newFreightAbsorbed - oldFreightAbsorbed);
-                const revaluationValue = formatNumberToFixed(
-                  receivedValueDelta - movementValue,
-                  2,
-                );
-
-                // Value moves in two steps, so the rows chain:
-                // previousWac -> wacAfterMovement -> updatedWac.
-                const wacAfterMovement =
-                  finalStockPool > 0
-                    ? formatNumberToFixed(
-                        (dbProduct.weightedAverageCost * dbP.stock +
-                          movementValue) /
-                          finalStockPool,
-                        4,
-                      )
-                    : dbProduct.weightedAverageCost;
-
-                if (changeInStock !== 0) {
-                  // A MOVEMENT row. `unitCost` is the cost of the units that
-                  // moved, as a positive magnitude (`change` carries the
-                  // direction), so change * unitCost === totalValueChange.
-                  // The line's post-update AVERAGE is not it: that describes
-                  // what remains, while the log describes what moved.
-                  stockLogs.push({
-                    product: dbProduct._id,
-                    change: changeInStock,
-                    previousStock: dbP.stock,
-                    currentStock: finalStockPool,
-                    unitCost: formatNumberToFixed(
-                      Math.abs(movementValue / changeInStock),
-                      2,
-                    ),
-                    previousWac: dbProduct.weightedAverageCost,
-                    currentWac: wacAfterMovement,
-                    totalValueChange: formatNumberToFixed(movementValue, 2),
-                    reason: stockReason,
-                    referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
-                    referenceId: supplierInvoice._id,
-                    user: user._id,
-                  });
-                }
-
-                if (Math.abs(revaluationValue) >= 0.01) {
-                  // A REVALUATION row. No units moved, so there is no
-                  // moved-unit cost and the identity cannot hold for any
-                  // value. Same convention as `adjustSupplierItemCost`:
-                  // `unitCost` is the NEW per-unit cost, and the WAC pair
-                  // plus the signed `totalValueChange` carry the movement.
-                  stockLogs.push({
-                    product: dbProduct._id,
-                    change: 0,
-                    previousStock: finalStockPool,
-                    currentStock: finalStockPool,
-                    unitCost:
-                      effectiveNewReceivedQty > 0
-                        ? formatNumberToFixed(
-                            newLineReceivedTotal / effectiveNewReceivedQty,
-                            2,
-                          )
-                        : 0,
-                    previousWac:
-                      changeInStock !== 0
-                        ? wacAfterMovement
-                        : dbProduct.weightedAverageCost,
-                    currentWac: formatNumberToFixed(updatedWac, 4),
-                    totalValueChange: revaluationValue,
-                    reason: "cost-adjustment",
-                    referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
-                    referenceId: supplierInvoice._id,
-                    user: user._id,
-                  });
-                }
-              }
-            }
-            // NOTE: the other lines on this invoice are deliberately left
-            // alone. Editing this item used to shift freight onto every other
-            // received line and rewrite its WAC — the bug that overstated
-            // profit on units already sold. Frozen freight means only the line
-            // being edited can move.
-
-            if (updatedWac < 0 || isNaN(updatedWac)) {
-              throw new AppError(
-                `WAC calculation produced an invalid result (${updatedWac}) for product ${dbP._id}. Aborting to protect inventory valuation.`,
-                500,
-              );
-            }
-
-            dbP.stock = finalStockPool;
-            dbP.weightedAverageCost = formatNumberToFixed(updatedWac, 4);
-            dbP.isAvailable = finalStockPool > 0;
-
-            const setPayload: Record<string, any> = {
-              stock: dbP.stock,
-              weightedAverageCost: dbP.weightedAverageCost,
-              isAvailable: dbP.isAvailable,
-            };
-
-            if (isSameItemBeingUpdated) {
-              if (newRetailPrice !== undefined) {
-                i.originalRetailPriceBaseline = dbP.listPrice;
-                dbP.listPrice = newRetailPrice;
-                setPayload.listPrice = newRetailPrice;
-              }
-              if (newSalePrice !== undefined) {
-                dbP.salePrice = newSalePrice;
-                setPayload.salePrice = newSalePrice;
-              }
-            }
-
-            productsUpdate.push({
-              updateOne: {
-                filter: { _id: dbP._id },
-                update: { $set: setPayload },
-              },
-            });
-
-            return i;
-          });
-
-          if (productsUpdate.length > 0) {
-            await Product.bulkWrite(productsUpdate, { session, ordered: true });
+          if (finalStockPool < 0) {
+            throw new AppError(
+              `Cannot process update: Stock for product ${dbProduct._id} would become negative.`,
+              400,
+            );
           }
+
+          // Because of the Financial Barrier above, we know for a fact that
+          // if receivedValueDelta changed, stock was untouched.
+          const receivedValueDelta = newLineReceivedTotal - oldLineReceivedTotal;
+
+          const updatedWac =
+            finalStockPool > 0
+              ? (dbProduct.weightedAverageCost * dbProduct.stock +
+                  receivedValueDelta) /
+                finalStockPool
+              : dbProduct.weightedAverageCost; // NEVER set to 0
+
+          if (updatedWac < 0 || isNaN(updatedWac)) {
+            throw new AppError(
+              `WAC calculation produced an invalid result (${updatedWac}) for product ${dbProduct._id}. Aborting to protect inventory valuation.`,
+              500,
+            );
+          }
+
+          if (changeInStock !== 0 || receivedValueDelta !== 0) {
+            // RECEIVING UNITS AND RE-PRICING THE LINE ARE TWO ECONOMIC
+            // EVENTS, and nothing here stops the admin doing both in one
+            // request: the financial barrier above only blocks a cost
+            // edit once money has moved or the stock has been consumed,
+            // so on an unpaid, untouched invoice `costPriceBeforeTax` and
+            // `receivedQuantity` can change together.
+            //
+            // When they do, `receivedValueDelta` mixes the new units
+            // arriving at the NEW cost with the re-pricing of the units
+            // already on the shelf. Dividing that blend by the arriving
+            // quantity reports a per-unit cost no unit ever had - the
+            // same fault `updateSupplierInvoice` had for a freight
+            // correction made alongside a receipt.
+            //
+            // Splitting it is exact, and the two terms sum back to
+            // `receivedValueDelta`:
+            //
+            //   movement    = newBase * changeInStock + freight delta
+            //   revaluation = oldReceivedQty * (newBase - oldBase)
+            //
+            // ALL of this line's freight delta belongs to the movement,
+            // because `updateSupplierItem` never re-stamps freight on
+            // units already received - arrivals absorb at the current
+            // rate, departures release exactly what they froze, and
+            // re-rating the shelf is a bill correction, which lives in
+            // `updateSupplierInvoice`.
+            const newBasePerUnit = baseUnitCost(itemBeingUpdated);
+            const newFreightAbsorbed = Number(itemBeingUpdated.shippingAbsorbed) || 0;
+
+            const movementValue =
+              newBasePerUnit * changeInStock +
+              (newFreightAbsorbed - oldFreightAbsorbed);
+            const revaluationValue = formatNumberToFixed(
+              receivedValueDelta - movementValue,
+              2,
+            );
+
+            // Value moves in two steps, so the rows chain:
+            // previousWac -> wacAfterMovement -> updatedWac.
+            const wacAfterMovement =
+              finalStockPool > 0
+                ? formatNumberToFixed(
+                    (dbProduct.weightedAverageCost * dbProduct.stock +
+                      movementValue) /
+                      finalStockPool,
+                    4,
+                  )
+                : dbProduct.weightedAverageCost;
+
+            if (changeInStock !== 0) {
+              // A MOVEMENT row. `unitCost` is the cost of the units that
+              // moved, as a positive magnitude (`change` carries the
+              // direction), so change * unitCost === totalValueChange.
+              // The line's post-update AVERAGE is not it: that describes
+              // what remains, while the log describes what moved.
+              stockLogs.push({
+                product: dbProduct._id,
+                change: changeInStock,
+                previousStock: dbProduct.stock,
+                currentStock: finalStockPool,
+                unitCost: formatNumberToFixed(
+                  Math.abs(movementValue / changeInStock),
+                  2,
+                ),
+                previousWac: dbProduct.weightedAverageCost,
+                currentWac: wacAfterMovement,
+                totalValueChange: formatNumberToFixed(movementValue, 2),
+                reason: stockReason,
+                referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+                referenceId: supplierInvoice._id,
+                user: user._id,
+              });
+            }
+
+            if (Math.abs(revaluationValue) >= 0.01) {
+              // A REVALUATION row. No units moved, so there is no
+              // moved-unit cost and the identity cannot hold for any
+              // value. Same convention as `adjustSupplierItemCost`:
+              // `unitCost` is the NEW per-unit cost, and the WAC pair
+              // plus the signed `totalValueChange` carry the movement.
+              stockLogs.push({
+                product: dbProduct._id,
+                change: 0,
+                previousStock: finalStockPool,
+                currentStock: finalStockPool,
+                unitCost:
+                  effectiveNewReceivedQty > 0
+                    ? formatNumberToFixed(
+                        newLineReceivedTotal / effectiveNewReceivedQty,
+                        2,
+                      )
+                    : 0,
+                previousWac:
+                  changeInStock !== 0
+                    ? wacAfterMovement
+                    : dbProduct.weightedAverageCost,
+                currentWac: formatNumberToFixed(updatedWac, 4),
+                totalValueChange: revaluationValue,
+                reason: "cost-adjustment",
+                referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+                referenceId: supplierInvoice._id,
+                user: user._id,
+              });
+            }
+          }
+
+          const setPayload: Record<string, any> = {
+            stock: finalStockPool,
+            weightedAverageCost: formatNumberToFixed(updatedWac, 4),
+            isAvailable: finalStockPool > 0,
+          };
+
+          // The baseline records what the catalogue price was BEFORE this
+          // invoice moved it, so it is read before the new price is staged.
+          if (newRetailPrice !== undefined) {
+            itemBeingUpdated.originalRetailPriceBaseline = dbProduct.listPrice;
+            setPayload.listPrice = newRetailPrice;
+          }
+          if (newSalePrice !== undefined) {
+            setPayload.salePrice = newSalePrice;
+          }
+
+          await Product.updateOne(
+            { _id: dbProduct._id },
+            { $set: setPayload },
+            { session },
+          );
 
           if (stockLogs.length > 0) {
             await StockLogs.create(stockLogs, { session, ordered: true });
           }
 
           supplierInvoice.fulfillmentStatus =
-            determineSupplierInvoiceFulfillmentStatus(finalItems);
+            determineSupplierInvoiceFulfillmentStatus(supplierInvoice.items);
           if (supplierInvoice.fulfillmentStatus === "received") {
             supplierInvoice.fulfilledAt = new Date();
           } else {
             supplierInvoice.fulfilledAt = undefined;
           }
 
-          supplierInvoice.items = finalItems;
-
           const itemTotals = computeInvoiceTotals(
-            finalItems,
+            supplierInvoice.items,
             supplierInvoice.shippingAndFees || 0,
           );
           supplierInvoice.subTotal = itemTotals.subTotal;
