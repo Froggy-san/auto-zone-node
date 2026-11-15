@@ -3256,7 +3256,6 @@ export const updateSupplierItem = catchAsync(
           }
 
           const setPayload: Record<string, any> = {
-            stock: finalStockPool,
             weightedAverageCost: formatNumberToFixed(updatedWac, 4),
             isAvailable: finalStockPool > 0,
           };
@@ -3271,11 +3270,52 @@ export const updateSupplierItem = catchAsync(
             setPayload.salePrice = newSalePrice;
           }
 
-          await Product.updateOne(
-            { _id: dbProduct._id },
-            { $set: setPayload },
+          // ONE write, and `stock` moves RELATIVELY.
+          //
+          // `$set: { stock: finalStockPool }` was not actually wrong here:
+          // the figure comes from this transaction's own read, and a
+          // concurrent writer would collide on the document, hand us a
+          // WriteConflict carrying TransientTransactionError, and
+          // runTransactionWithRetry would re-run the callback against the
+          // committed value. The transaction is what protects it, not the
+          // operator.
+          //
+          // `$inc` is used anyway because it costs nothing: `$inc` and `$set`
+          // travel in the same update document, so this is still a single
+          // round trip - `deleteSupplierItem` already writes stock and WAC
+          // together this way. What it buys is that the write stays correct
+          // on its own terms, rather than only while every path that moves
+          // stock happens to be inside a transaction. The guard filter is the
+          // same oversell protection the shared `updateProductsStock` helper
+          // applies; the helper itself is not used here only because it
+          // cannot carry `listPrice`/`salePrice`, and routing those through a
+          // second write is the extra round trip worth avoiding.
+          const productFilter: Record<string, any> = { _id: dbProduct._id };
+          const productUpdate: Record<string, any> = { $set: setPayload };
+
+          if (changeInStock !== 0) {
+            productUpdate.$inc = { stock: changeInStock };
+            if (changeInStock < 0) {
+              productFilter.stock = { $gte: -changeInStock };
+            }
+          }
+
+          const productWrite = await Product.updateOne(
+            productFilter,
+            productUpdate,
             { session },
           );
+
+          // A filter that matched nothing means the shelf moved under us, so
+          // abort rather than commit an invoice edit whose stock never landed.
+          if (productWrite.matchedCount !== 1) {
+            throw new AppError(
+              changeInStock < 0
+                ? `Cannot reduce the received quantity for '${dbProduct.name}': the shelf no longer holds the ${-changeInStock} unit(s) this correction takes back.`
+                : `Failed to update the stock for '${dbProduct.name}'.`,
+              changeInStock < 0 ? 409 : 500,
+            );
+          }
 
           if (stockLogs.length > 0) {
             await StockLogs.create(stockLogs, { session, ordered: true });
