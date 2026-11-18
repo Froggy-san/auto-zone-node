@@ -11,7 +11,12 @@ import { createStockAdjustmentSchema } from "../validators/stockAdjustment.valid
 const router = express.Router();
 router.use(protect, restrictTo("admin"));
 
-router.route("/:id").patch(validate(paramIdSchema), approveStockAdjustment);
+// Approving is its own action, not an edit of the document. `PATCH /:id`
+// read as "update this adjustment", which is a route this resource will
+// eventually want for something else.
+router
+  .route("/:id/approve")
+  .patch(validate(paramIdSchema), approveStockAdjustment);
 
 router
   .route("/")

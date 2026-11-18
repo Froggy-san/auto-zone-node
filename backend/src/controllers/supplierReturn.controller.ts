@@ -24,6 +24,10 @@ import {
   syncSupplierBalances,
 } from "../services/supplierBalance.service";
 import { updateProductsStock, UpdateStock } from "./product.controller";
+import {
+  getPendingAdjustmentHolds,
+  mergeHolds,
+} from "../services/stockHolds.service";
 import { baseUnitCost } from "../services/invoiceShipping.service";
 import { MAX_WRITE_OFF_LIMIT } from "../constants";
 
@@ -253,6 +257,16 @@ export const createSupplierReturn = catchAsync(
         });
       });
 
+      // A DRAFT RETURN IS NOT THE ONLY CLAIM ON THE SHELF. An adjustment
+      // awaiting approval has reported units missing that are still counted
+      // in `Product.stock`, and the two features could not see each other:
+      // the same 10 units could be committed to a draft return AND a pending
+      // write-off, and whichever was confirmed second failed at commit time.
+      mergeHolds(
+        draftedProductsMap,
+        await getPendingAdjustmentHolds(uniqueProductIds, session),
+      );
+
       let subTotalRefund = 0;
       // Track accumulated quantities within THIS specific request
       // (prevents bypassing limits by sending the same item multiple times in the array)
@@ -352,7 +366,7 @@ export const createSupplierReturn = catchAsync(
 
         if (totalAttemptedForShelf > dbProduct.stock) {
           throw new AppError(
-            `Cannot return ${totalAttemptedForShelf} units of ${dbProduct.name}. You only have ${dbProduct.stock} in physical stock, and ${alreadyDraftedFromShelf} are reserved in other drafts.`,
+            `Cannot return ${totalAttemptedForShelf} units of ${dbProduct.name}. You only have ${dbProduct.stock} in physical stock, and ${alreadyDraftedFromShelf} are reserved by other draft returns or adjustments awaiting approval.`,
             400,
           );
         }
@@ -605,6 +619,16 @@ export const updateSupplierReturn = catchAsync(
         });
       });
 
+      // A DRAFT RETURN IS NOT THE ONLY CLAIM ON THE SHELF. An adjustment
+      // awaiting approval has reported units missing that are still counted
+      // in `Product.stock`, and the two features could not see each other:
+      // the same 10 units could be committed to a draft return AND a pending
+      // write-off, and whichever was confirmed second failed at commit time.
+      mergeHolds(
+        draftedProductsMap,
+        await getPendingAdjustmentHolds(uniqueProductIds, session),
+      );
+
       let subTotalRefund = 0;
 
       // Intra-request tally to prevent duplicate item bypassing
@@ -704,7 +728,7 @@ export const updateSupplierReturn = catchAsync(
 
         if (totalAttemptedForShelf > dbProduct.stock) {
           throw new AppError(
-            `Cannot return ${totalAttemptedForShelf} units of ${dbProduct.name}. You only have ${dbProduct.stock} left in physical stock, and ${alreadyDraftedFromShelf} are reserved in OTHER draft returns.`,
+            `Cannot return ${totalAttemptedForShelf} units of ${dbProduct.name}. You only have ${dbProduct.stock} left in physical stock, and ${alreadyDraftedFromShelf} are reserved by OTHER draft returns or by adjustments awaiting approval.`,
             400,
           );
         }

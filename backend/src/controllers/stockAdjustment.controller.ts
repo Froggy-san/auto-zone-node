@@ -1,95 +1,199 @@
-import { Request, Response, NextFunction } from "express";
+import { Request, Response } from "express";
 import { catchAsync } from "../utils/catchAsync";
 import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { AppError } from "../utils/appError";
 import { Product } from "../models/product.model";
-import StockLogs from "../models/stockLogsModel";
-import { FinancialTransaction } from "../models/financialTransaction.model";
+import StockLogs, { IStockLog } from "../models/stockLogsModel";
 import { CreateStockAdjustmentInputs } from "../validators/stockAdjustment.validator";
 import { StockAdjustment } from "../models/stockAdjustment.model";
-import { formatNumberToFixed } from "../utils/helper";
+import { assertQuantityFitsUnit, formatNumberToFixed } from "../utils/helper";
 import { MODEL_NAMES } from "../@types/modelNames";
+import { updateProductsStock, UpdateStock } from "./product.controller";
+import { getStockHolds } from "../services/stockHolds.service";
 
 //! There are alot of missing controller here
+//  Still missing: list / read, cancel-or-reject, edit-while-pending, and a
+//  "draft" path (create goes straight to pending_approval, so the `draft`
+//  status is currently unreachable).
 
+/**
+ * Create an adjustment for approval. NOTHING MOVES HERE - the stock is only
+ * touched when it is approved, so this endpoint's whole job is to record a
+ * claim and check that the claim is plausible.
+ */
 export const createStockAdjustment = catchAsync(
-  async (req: Request, res: Response, next: NextFunction) => {
-    await runTransactionWithRetry(async (session) => {
-      const {
-        adjustmentType,
-        reason,
-        items,
-        notes,
-      }: CreateStockAdjustmentInputs = req.body;
-      const user = req.user;
+  async (req: Request, res: Response) => {
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
 
-      if (!user) throw new AppError("Unauthorized", 401);
+    const adjustment = await runTransactionWithRetry(async (session) => {
+      const { reason, items, notes }: CreateStockAdjustmentInputs = req.body;
 
-      // 1. Process items to fetch current WAC
-      const processedItems = [];
-      let totalAdjustmentValue = 0;
-      const productIds = items.map((item) => item.product);
       const productIdsSet = Array.from(
-        new Set(productIds.map((id: any) => id.toString())),
+        new Set(items.map((item) => item.product.toString())),
       );
+
+      // One line per product. Two lines for the same product would have to
+      // share this document's reason anyway, and they make every tally below
+      // (and the admin reading it) ambiguous for no gain.
+      if (productIdsSet.length !== items.length) {
+        throw new AppError(
+          "Each product may appear only once in an adjustment. Combine the lines for that product.",
+          400,
+        );
+      }
+
       const products = await Product.find({
         _id: { $in: productIdsSet },
       }).session(session);
       const productsMap = new Map(products.map((p) => [p._id.toString(), p]));
+
+      // What is already promised to draft returns and other pending
+      // adjustments. ON-HAND IS NOT AVAILABLE: without this, the same 10
+      // units could be committed twice and the conflict surfaced only when
+      // the second document was confirmed. See stockHolds.service.
+      const holds = await getStockHolds(productIdsSet, session);
+
+      const processedItems = [];
+
       for (const item of items) {
         const product = productsMap.get(item.product.toString());
         if (!product) {
           throw new AppError(`Product ${item.product} not found`, 404);
         }
 
-        const totalValue = item.quantity * (product.weightedAverageCost || 0);
+        // Needs the product, so it cannot be a Zod rule.
+        assertQuantityFitsUnit(product, item.quantity);
 
-        totalAdjustmentValue += totalValue;
+        const wac = product.weightedAverageCost || 0;
+        const isIncrease = item.quantity > 0;
+
+        // --- can we actually take them off the shelf? -------------------
+        if (!isIncrease) {
+          const held = holds.get(product._id.toString()) || 0;
+          const available = (product.stock || 0) - held;
+          const wanted = Math.abs(item.quantity);
+
+          if (wanted > available) {
+            throw new AppError(
+              `Cannot report ${wanted} units of ${product.name} as missing. ${product.stock} are in stock${held ? ` and ${held} are already reserved by a draft return or another pending adjustment` : ""}, leaving ${available} available.`,
+              400,
+            );
+          }
+        }
+
+        // --- what are the units worth? ----------------------------------
+        //
+        // A decrease always leaves at the current average, and a found unit
+        // joins the pool it is found in, so WAC decides the cost. The one
+        // case WAC cannot answer is a product that was never received on a
+        // supplier invoice: `weightedAverageCost` defaults to 0 and nothing
+        // but a receipt or a cost adjustment ever writes it. Valuing found
+        // units at 0 would put them on the shelf free and report 100% margin
+        // on every later sale, for ever.
+        //
+        // So a cost may be SUPPLIED, and only then. It may not override a
+        // real WAC: that would be two cost formulas over one pool - the same
+        // mistake as taking returned goods out at invoice cost - and it
+        // would let anyone mark inventory up with one field and no document
+        // behind it.
+        let effectiveCost = wac;
+
+        if (isIncrease && wac <= 0) {
+          if (typeof item.unitCost !== "number" || item.unitCost <= 0) {
+            throw new AppError(
+              `${product.name} has no cost on record (it has never been received on a supplier invoice), so found units cannot be valued automatically. Send a unitCost for this line.`,
+              400,
+            );
+          }
+          effectiveCost = item.unitCost;
+        } else if (
+          typeof item.unitCost === "number" &&
+          Math.abs(item.unitCost - wac) >= 0.01
+        ) {
+          throw new AppError(
+            `${product.name} already has a weighted average cost of ${wac}, so a unitCost of ${item.unitCost} cannot be applied. Units leave and join the pool at its average; correct the cost basis with a supplier invoice cost adjustment instead.`,
+            400,
+          );
+        }
+
+        const cost = formatNumberToFixed(effectiveCost, 4);
+
         processedItems.push({
           product: product._id,
-          quantity: item.quantity, // Absolute number (e.g., 2)
-          unitCost: product.weightedAverageCost || 0, // Snapshot current WAC
-          totalValue: formatNumberToFixed(totalValue, 2),
+          quantity: item.quantity, // signed
+          reason: item.reason ?? reason,
+          unitCost: cost,
+          // Re-stamped at approval; kept so the drift is on the record.
+          unitCostAtRequest: cost,
+          totalValue: formatNumberToFixed(item.quantity * cost, 2),
         });
       }
 
-      // 2. Create the document
       const stockAdjustment = new StockAdjustment({
-        adjustmentType, // "increase" or "decrease"
+        // `adjustmentType` and the totals are derived by the model hook.
         reason,
         status: "pending_approval", // Skips draft, goes straight to manager
         items: processedItems,
-        totalAdjustmentValue,
         notes,
         adjustedBy: user._id,
       });
 
       await stockAdjustment.save({ session });
 
-      return res.status(201).json({
-        message: "Stock adjustment created and pending approval",
-        data: stockAdjustment,
-      });
+      return stockAdjustment;
+    });
+
+    return res.status(201).json({
+      status: "success",
+      message: "Stock adjustment created and pending approval",
+      data: { data: adjustment },
     });
   },
 );
 
+/**
+ * Approve an adjustment and move the stock.
+ *
+ * Two things are deliberate here:
+ *
+ *  1. THE COST IS RE-STAMPED. Inventory leaves at the average in force when
+ *     it leaves, not when a form was filled in, so every line is re-costed
+ *     from the product as it stands now. `unitCostAtRequest` keeps the
+ *     submitted figure and `valuationDrift` reports the difference, because
+ *     committing a number the approver never saw would defeat the approval.
+ *
+ *  2. NO FINANCIAL TRANSACTION IS WRITTEN. See the model header: the ledger
+ *     records settlements with a counterparty, and this settles nothing. The
+ *     `StockLog` rows below are the financial record.
+ */
 export const approveStockAdjustment = catchAsync(
-  async (req: Request, res: Response, next: NextFunction) => {
-    await runTransactionWithRetry(async (session) => {
-      const { id } = req.params;
-      const user = req.user;
+  async (req: Request, res: Response) => {
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
 
-      if (!user) throw new AppError("Unauthorized", 401);
+    const result = await runTransactionWithRetry(async (session) => {
+      const { id } = req.params;
 
       // 1. Fetch the Adjustment
       const adjustment = await StockAdjustment.findById(id).session(session);
       if (!adjustment) throw new AppError("Adjustment not found", 404);
-      if (adjustment.status === "completed") {
-        throw new AppError("This adjustment is already completed", 400);
-      }
 
-      const isIncrease = adjustment.adjustmentType === "increase";
+      // Only a document that was actually submitted for approval may be
+      // approved. The old check tested `=== "completed"` alone, which let a
+      // CANCELED adjustment be approved and move stock.
+      if (adjustment.status !== "pending_approval") {
+        const why =
+          adjustment.status === "completed"
+            ? "has already been approved"
+            : adjustment.status === "canceled"
+              ? "was canceled"
+              : "is still a draft and has not been submitted for approval";
+        throw new AppError(
+          `Adjustment ${adjustment.adjustmentNumber} ${why}.`,
+          400,
+        );
+      }
 
       const productIds = adjustment.items.map((item) => item.product);
       const productIdsSet = Array.from(
@@ -106,18 +210,18 @@ export const approveStockAdjustment = catchAsync(
 
       const productsMap = new Map(products.map((p) => [p._id.toString(), p]));
 
-      const financialEntries = [];
-      const productUpdates: any[] = [];
-      const stockLogs: any[] = [];
+      const logs: IStockLog[] = [];
+      const stockUpdates: UpdateStock[] = [];
+      const estimatedBefore = adjustment.estimatedTotalValue;
 
-      // 2. Loop through items and update physical stock
+      // 2. Loop through items, re-cost them, and move the physical stock
       for (const item of adjustment.items) {
         const product = productsMap.get(item.product.toString());
         if (!product)
           throw new AppError(`Product ${item.product} not found`, 404);
 
-        // Calculate exact change with sign (- or +)
-        const changeAmount = isIncrease ? item.quantity : -item.quantity;
+        // Already signed on the line.
+        const changeAmount = item.quantity;
 
         if (product.stock + changeAmount < 0) {
           throw new AppError(
@@ -127,86 +231,105 @@ export const approveStockAdjustment = catchAsync(
         }
 
         const previousStock = product.stock;
-        const previousWac = product.weightedAverageCost;
+        const previousWac = product.weightedAverageCost || 0;
+        const newStock = previousStock + changeAmount;
 
-        // NOTE: Standard accounting rule -> Shrinkage/Found stock happens at CURRENT WAC.
-        // Therefore, WAC itself does NOT change during an adjustment, only the quantity changes!
-        const currentWac = previousWac;
+        // RE-COST. Prefer the live average; fall back to the figure the line
+        // was raised with, which for a product with no cost basis IS the
+        // cost the admin supplied at submission.
+        const effectiveCost = formatNumberToFixed(
+          previousWac > 0 ? previousWac : item.unitCostAtRequest || 0,
+          4,
+        );
 
-        // Update Product
+        // NOTE: Standard accounting rule -> shrinkage and found stock happen
+        // at the CURRENT average, so WAC does not move: value leaves or
+        // joins at the rate the pool is already carrying.
+        //
+        // The exception is a pool with no cost basis at all. An increase into
+        // a WAC of 0 at a supplied cost ESTABLISHES the average, the same way
+        // a receipt would - there is no average to preserve. Every other case
+        // leaves it alone.
+        let currentWac = previousWac;
+        if (changeAmount > 0 && previousWac <= 0 && effectiveCost > 0) {
+          currentWac = formatNumberToFixed(
+            (previousWac * previousStock + changeAmount * effectiveCost) /
+              newStock,
+            4,
+          );
+        }
 
-        product.stock += changeAmount;
-        productUpdates.push({
-          updateOne: {
-            filter: { _id: product._id },
-            update: {
-              $inc: { stock: changeAmount },
-              $set: {
-                isAvailable: product.stock > 0,
-              },
-            },
-          },
+        stockUpdates.push({
+          id: product._id.toString(),
+          change: changeAmount,
+          currentStock: newStock,
+          // Only sent when it actually moved, so the usual case leaves the
+          // stored average untouched.
+          ...(currentWac !== previousWac
+            ? { newWeightedAverageCost: currentWac }
+            : {}),
         });
 
-        // 3. Create the Detailed Stock Log
-        const totalValueChange = changeAmount * previousWac;
+        item.unitCost = effectiveCost;
+        item.totalValue = formatNumberToFixed(changeAmount * effectiveCost, 2);
 
-        stockLogs.push({
+        // 3. The stock log, which is also the financial record.
+        //
+        // Movement row: `change` carries the direction and `unitCost` is a
+        // positive magnitude, so change x unitCost === totalValueChange,
+        // signed. Negative when value leaves the shelf.
+        logs.push({
           product: product._id,
           change: changeAmount,
           previousStock,
-          currentStock: product.stock,
-          unitCost: previousWac, // Cost used for this movement
+          currentStock: newStock,
+          unitCost: Math.abs(effectiveCost),
           previousWac,
           currentWac,
-          totalValueChange,
-          reason: "stock-adjustment", // Matches your STOCK_CHANGE_REASON enum
+          totalValueChange: formatNumberToFixed(
+            changeAmount * effectiveCost,
+            2,
+          ),
+          reason: "stock-adjustment",
           referenceId: adjustment._id,
           referenceType: MODEL_NAMES.STOCK_ADJUSTMENT,
           user: user._id,
-        });
+        } as unknown as IStockLog);
       }
 
-      // 4. Create Financial Ledger Entry (if there is a financial value)
-      if (adjustment.totalAdjustmentValue > 0) {
-        financialEntries.push({
-          // If decrease (shrinkage/damaged), it's an expense.
-          // If increase (found stock), it's income/asset gain.
-          //! if the amount being adjusted is in the positive, how come the transaction type is an income here? shouldn't it be an expense in both case if the stock adjustment is increasing or decreasing?
-          transactionType: isIncrease ? "income" : "expense",
-          amount: adjustment.totalAdjustmentValue,
-          paymentMethod: "system-adjustment",
-          referenceType: MODEL_NAMES.STOCK_ADJUSTMENT,
-          referenceId: adjustment._id,
-          description: `Inventory ${isIncrease ? "Gain" : "Shrinkage"} - Ref: ${adjustment.adjustmentNumber} - Reason: ${adjustment.reason}`,
-          recordedBy: user._id,
-        });
+      // 4. Move the stock through the shared helper - one write per product,
+      //    carrying the `$inc`, `isAvailable` and any WAC change together.
+      //    It applies the guard filter (a decrement cannot match a product
+      //    that no longer has the units) and checks matchedCount. The
+      //    hand-rolled bulkWrite this replaces had neither, and `min: 0` on
+      //    Product.stock does not apply to `$inc`.
+      if (stockUpdates.length) {
+        await updateProductsStock(stockUpdates, session);
+        await StockLogs.create(logs, { session, ordered: true });
       }
 
-      if (productUpdates.length > 0) {
-        await Product.bulkWrite(productUpdates, {
-          session,
-          ordered: true,
-        });
-      }
-      if (stockLogs.length) {
-        await StockLogs.create(stockLogs, { session, ordered: true });
-      }
-      if (financialEntries.length) {
-        await FinancialTransaction.create(financialEntries, {
-          session,
-          ordered: true,
-        });
-      }
-      // 5. Finalize the Adjustment Document
+      // 5. Finalize the Adjustment Document. The hook recomputes the totals
+      //    from the re-stamped line costs.
       adjustment.status = "completed";
       adjustment.approvedBy = user._id;
+      adjustment.approvedAt = new Date();
       await adjustment.save({ session });
 
-      return res.status(200).json({
-        message: "Stock adjustment approved and stock updated",
-        data: adjustment,
-      });
+      return {
+        adjustment,
+        // What the approver was shown versus what was committed.
+        submittedValue: estimatedBefore,
+        approvedValue: adjustment.totalAdjustmentValue,
+        valuationDrift: adjustment.valuationDrift,
+      };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: result.valuationDrift
+        ? `Stock adjustment approved. Costs moved since it was submitted: committed ${result.approvedValue} instead of ${result.submittedValue}.`
+        : "Stock adjustment approved and stock updated",
+      data: result,
     });
   },
 );

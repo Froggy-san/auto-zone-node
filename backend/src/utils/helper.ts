@@ -1,6 +1,7 @@
 import { Request } from "express";
 import fs from "fs/promises";
 import path from "path";
+import { AppError } from "./appError";
 export function normalizeReqQuery(req: Request) {
   const normalizedQuery: any = {};
   Object.keys(req.query).forEach((key) => {
@@ -142,3 +143,37 @@ export const formatNumberToFixed = (number: any, decimals: number = 4) =>
 
 //   return filtersObj;
 // }
+
+/**
+ * A QUANTITY HAS TO FIT THE PRODUCT'S UNIT OF MEASURE.
+ *
+ * `Product.unitOfMeasurement` is "unit" | "kg" | "liter". Half a litre of
+ * coolant is a real quantity; half a brake pad is a typo. Nothing in the
+ * system checked this, so a fractional quantity of a discrete product was
+ * accepted everywhere and then carried through `$inc` into `Product.stock`,
+ * leaving the shelf at 4.5 units for ever.
+ *
+ * This lives here, and not in a Zod schema, because the rule depends on the
+ * PRODUCT document: the payload only carries an id. The validate middleware
+ * runs before the controller, has no session, and would have to query Mongo
+ * outside the transaction to answer - duplicating a read the controller has
+ * already made, and against a snapshot the write would not share. So Zod
+ * checks what the payload can answer on its own (a non-zero number) and the
+ * controller calls this once it holds the product.
+ *
+ * Takes the sign in its stride: it is the MAGNITUDE that has to be whole, so
+ * -3 passes and -2.5 does not.
+ */
+export const assertQuantityFitsUnit = (
+  product: { name?: string; unitOfMeasurement?: string },
+  quantity: number,
+) => {
+  const unit = product.unitOfMeasurement || "unit";
+  if (unit !== "unit") return;
+  if (Number.isInteger(quantity)) return;
+
+  throw new AppError(
+    `${product.name ?? "This product"} is measured in whole units, so ${quantity} is not a valid quantity. Use a whole number, or change the product's unit of measurement if it is sold by weight or volume.`,
+    400,
+  );
+};
