@@ -6,6 +6,7 @@ import {
   SUPPLIER_PAYMENT_STATUS_VALUES,
 } from "../models/supplierInvoice.model";
 import { SUPPLIER_REFUND_METHODS } from "../models/supplierReturn.model";
+import { NOTE_ORIGINS } from "../models/debitCreditNote.model";
 
 const itemSchema = z.object({
   _id: objectIdSchema,
@@ -187,6 +188,22 @@ export const AdjustSupplierItemCostSchema = z.object({
 
   body: withPriceRefinement(
     z.object({
+      // WHAT HAPPENED. Required, and deliberately without a default: the two
+      // cases are indistinguishable from the numbers - a mis-keyed 100 that
+      // should have been 90 looks exactly like a supplier credit of 10 per
+      // unit - so a default would be the server guessing. It is stored on the
+      // note as `origin`; see NOTE_ORIGINS.
+      correction: z.enum(NOTE_ORIGINS, {
+        message:
+          "Say what happened: 'supplier_issued' if the supplier re-priced or misbilled, or 'entry_error' if we keyed the line wrong.",
+      }),
+      // How the supplier makes good anything left over after the invoice's
+      // own outstanding balance has been offset. Only the EXCESS follows this
+      // choice, and only on a credit note - the model hook clears it on a
+      // debit note. See the controller.
+      refundMethod: z
+        .enum(SUPPLIER_REFUND_METHODS)
+        .default("supplier_credit"),
       newCostPriceBeforeTax: z.coerce.number().min(0).optional(),
       newDiscountPercentage: z.coerce.number().min(0).optional(),
       newTaxPercentage: z.coerce.number().min(0).optional(),

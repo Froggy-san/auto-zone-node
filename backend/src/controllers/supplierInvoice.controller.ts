@@ -457,6 +457,7 @@ export const updateSupplierInvoice = catchAsync(
         const targetStatus = body.status || supplierInvoice.status;
 
         // Drafts should be freely editable.
+        //! Inside the supplier invoice status there is no "returned" flag, and as far as i know the retuned flag inside the fullfillment status isn't being used anywhere in the app.
         const lockedStatuses = ["canceled", "returned"];
         const isAlreadyLocked = lockedStatuses.includes(currentStatus);
 
@@ -2894,6 +2895,12 @@ export const updateSupplierItem = catchAsync(
           if (!itemBeingUpdated)
             throw new AppError("Failed to find item inside invoice", 404);
 
+          if (supplierInvoice.status === "canceled")
+            throw new AppError(
+              "Cannot update an item on a canceled invoice.",
+              400,
+            );
+
           if (itemBeingUpdated.isReturned) {
             throw new AppError(
               "Cannot modify an item that has already been marked as returned.",
@@ -3015,6 +3022,47 @@ export const updateSupplierItem = catchAsync(
             }
           }
 
+          // 5. Note Lock: once a note DESCRIBES this line, its cost and
+          //    billable quantity are settled, exactly as they are for a
+          //    short-closed line.
+          //
+          //    An APPROVED but UNPAID invoice leaves both correction routes
+          //    open at once - this handler (which moves `grandTotal`) and
+          //    `adjustSupplierItemCost` (which leaves `grandTotal` alone and
+          //    raises a note for the difference). Using them in turn
+          //    double-counts the same correction: raise a 100 credit note on
+          //    an unpaid 1,000 invoice and AP is correctly 900, then edit the
+          //    cost here and the invoice drops to 900 while the note still
+          //    stands, for 800.
+          //
+          //    Worse, it corrupts the arithmetic permanently.
+          //    `adjustSupplierItemCost` reads `originalNetUnitCost` off this
+          //    line and assumes it is still the AS-APPROVED figure, adding
+          //    the notes since as deltas; it never writes the line itself,
+          //    which is the whole point of the note. Editing the stored cost
+          //    underneath makes that baseline count the same difference
+          //    twice, and every later adjustment inherits the error.
+          //
+          //    Receiving goods is still allowed - that moves quantity, not
+          //    price, and no note describes it.
+          if (isLiabilityOrCostUpdate) {
+            const describingNote = await DebitCreditNote.findOne({
+              referenceInvoice: supplierInvoice._id,
+              "items.invoiceItemId": itemBeingUpdated._id,
+              status: { $ne: "voided" },
+            })
+              .select("noteNumber type cause")
+              .lean()
+              .session(session);
+
+            if (describingNote) {
+              throw new AppError(
+                `Cannot change the cost or ordered quantity of this line: ${describingNote.type} note ${describingNote.noteNumber} already describes it. Correct it with another note via the cost adjustment endpoint, which keeps the invoice and the notes in agreement.`,
+                400,
+              );
+            }
+          }
+
           // ----------------------------------
 
           // 2. Apply updates (Safe to do now, as we blocked invalid financial changes above)
@@ -3132,7 +3180,8 @@ export const updateSupplierItem = catchAsync(
 
           // Because of the Financial Barrier above, we know for a fact that
           // if receivedValueDelta changed, stock was untouched.
-          const receivedValueDelta = newLineReceivedTotal - oldLineReceivedTotal;
+          const receivedValueDelta =
+            newLineReceivedTotal - oldLineReceivedTotal;
 
           const updatedWac =
             finalStockPool > 0
@@ -3176,7 +3225,8 @@ export const updateSupplierItem = catchAsync(
             // re-rating the shelf is a bill correction, which lives in
             // `updateSupplierInvoice`.
             const newBasePerUnit = baseUnitCost(itemBeingUpdated);
-            const newFreightAbsorbed = Number(itemBeingUpdated.shippingAbsorbed) || 0;
+            const newFreightAbsorbed =
+              Number(itemBeingUpdated.shippingAbsorbed) || 0;
 
             const movementValue =
               newBasePerUnit * changeInStock +
@@ -4033,7 +4083,7 @@ export const deleteSupplierItem = catchAsync(
 
 export const adjustSupplierItemCost = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
-    await runTransactionWithRetry(async (session) => {
+    const result = await runTransactionWithRetry(async (session) => {
       const { invoiceId, itemId } = req.params;
 
       const {
@@ -4043,6 +4093,8 @@ export const adjustSupplierItemCost = catchAsync(
         newRetailPrice,
         newSalePrice,
         notes,
+        correction,
+        refundMethod,
       }: AdjustSupplierItemCostInput = req.body;
 
       const user = req.user;
@@ -4078,6 +4130,59 @@ export const adjustSupplierItemCost = catchAsync(
         );
       }
 
+      // ===================================================================
+      // WHOSE CORRECTION IS THIS, AND IS OUR ENTRY STILL AMENDABLE?
+      // ===================================================================
+      //
+      // A note is a document that passes between two parties, so it is the
+      // right instrument whenever a real obligation exists - and that is NOT
+      // the same question as whose mistake it was.
+      //
+      //   supplier_issued -> always a note. The invoice must keep what they
+      //     actually billed, and the note carries the difference. This is why
+      //     the guard here is NOT the mirror of `updateSupplierItem`'s: that
+      //     handler refuses once money has moved or stock was consumed,
+      //     because history must not be rewritten, whereas refusing a
+      //     supplier's credit memo merely because the invoice is unpaid would
+      //     force the admin to falsify the invoice to match it.
+      //
+      //   entry_error -> depends entirely on whether our own entry can still
+      //     be put right. While the invoice is unpaid AND none of the batch
+      //     has been consumed, nothing has happened yet that a note needs to
+      //     describe: just correct the line so our record matches their paper.
+      //     Raising a note instead would mint `availableStoreCredit` the
+      //     supplier never granted, which `allocateSupplierStoreCredit` would
+      //     then spend on a DIFFERENT invoice - the books net out and one
+      //     document silently overpays while another underpays.
+      //
+      //     Once it IS paid, or the goods are sold, that window is shut and
+      //     the mistake has become a genuine obligation: we overpaid them, or
+      //     we costed sold stock wrongly and the COGS is already posted. A
+      //     note is then correct, not a consolation - it is the only thing
+      //     that can split the variance into `inventoryVariance` and
+      //     `cogsVariance`, which amending the line cannot do. What it still
+      //     is NOT is something the supplier knows about, so it is stamped
+      //     `origin: "entry_error"` for reconciliation.
+      if (correction === "entry_error") {
+        const stillUnpaid = invoice.paymentStatus === "unpaid";
+        const touchedLog = stillUnpaid
+          ? await isStockTouched({
+              productId: item.product.toString(),
+              date: item.createdAt ?? invoice.createdAt,
+              session,
+            })
+          : null;
+
+        if (stillUnpaid && !touchedLog) {
+          throw new AppError(
+            `No note is owed here. Nothing has been paid on this invoice and none of this batch has been consumed, so a mis-keyed line is still just our entry: correct it with PATCH /supplierInvoices/${invoice._id}/items/${itemId} so the invoice matches the supplier's paper. Raising a note would record credit the supplier never granted.`,
+            400,
+          );
+        }
+        // Otherwise fall through: the window has shut, so this really is an
+        // obligation now and a note is the right way to carry it.
+      }
+
       // 2. Extract EXACT old shipping per unit
       const oldItemCost = item.costPriceBeforeTax;
       const oldItemDisc = (oldItemCost * (item.discountPercentage || 0)) / 100;
@@ -4101,10 +4206,35 @@ export const adjustSupplierItemCost = catchAsync(
 
       const originalNetUnitCost = oldCostWithoutShipping + shippingPerUnit;
 
-      // 2.5 FETCH PREVIOUS ADJUSTMENTS
+      // 2.5 FETCH PREVIOUS PRICE ADJUSTMENTS
+      //
+      // Only notes that changed this line's UNIT COST compose into a running
+      // baseline. Two kinds had to be excluded, and both were being counted:
+      //
+      //   - SHORT-CLOSE notes, which credit out undelivered QUANTITY. Their
+      //     `differencePerUnit` is the whole unit cost, not a delta against
+      //     it, so summing one drove the effective cost to about zero. On a
+      //     line of 10 at 100 with 7 received and 3 short-closed, correcting
+      //     the kept units from 100 to 90 then computed a baseline of 0, a
+      //     differencePerUnit of +90 and a DEBIT note for 630 - when the
+      //     truth is a credit for 70. And this is the documented flow:
+      //     `billableQty` exists precisely to price an adjustment on a
+      //     short-closed line.
+      //
+      //   - VOIDED notes. `reopenShortClosedItem` voids rather than deletes,
+      //     and a voided note contributes 0 everywhere else
+      //     (`noteContribution`, the balance aggregations), so it must
+      //     contribute 0 here too. Otherwise reopening left a ghost in the
+      //     baseline for ever.
+      //
+      // `$ne: "short_close"` rather than `=== "price_adjustment"` so notes
+      // written before `cause` existed still count: a schema default does not
+      // write itself into documents already stored.
       const previousNotes = await DebitCreditNote.find({
         referenceInvoice: invoice._id,
         "items.invoiceItemId": item._id, // Match the exact line item
+        cause: { $ne: "short_close" },
+        status: { $ne: "voided" },
       }).session(session);
 
       // Sum up all previous variance per unit
@@ -4135,10 +4265,15 @@ export const adjustSupplierItemCost = catchAsync(
       const formattedNewNetUnitCost = formatNumberToFixed(rawNewNetUnitCost, 4);
 
       //! This fomratting might cause problems btw, if the could somehow fails on trial check the formatted values.
+      // It won't but i will leave the comment here until testing
       if (
         formatNumberToFixed(currentEffectiveNetUnitCost, 4) ===
         formattedNewNetUnitCost
       ) {
+        console.log(
+          `Formmated number of current effective net unit cost ${currentEffectiveNetUnitCost}`,
+          `new formmated net unit cost ${formattedNewNetUnitCost}`,
+        );
         throw new AppError("The net cost per unit remains unchanged.", 400);
       }
 
@@ -4241,8 +4376,20 @@ export const adjustSupplierItemCost = catchAsync(
 
       // 9. Create the Debit/Credit Note
 
+      // Snapshot what this invoice owes BEFORE the note touches it (see
+      // supplierBalance.service).
+      const unpaidBefore = invoiceUnpaidContribution(invoice);
+
       const note = new DebitCreditNote({
         type: noteType,
+        cause: "price_adjustment",
+        // Whose correction this is. Changes no arithmetic; it records whether
+        // the supplier already knows about the note.
+        origin: correction,
+        // Only consulted on a CREDIT note, and only for whatever is left
+        // after the invoice's own balance is offset below. The model hook
+        // clears it on a debit note.
+        refundMethod,
         supplier: invoice.supplierId,
         referenceInvoice: invoice._id,
         items: [
@@ -4262,17 +4409,97 @@ export const adjustSupplierItemCost = catchAsync(
         createdBy: user._id,
       });
 
+      // 10. A CREDIT NOTE OFFSETS THIS INVOICE BEFORE IT BECOMES CREDIT.
+      //
+      //     A credit note does not mean "the supplier owes us cash". It means
+      //     "we owe them less than the invoice says". Which of those it turns
+      //     into depends on whether there is still a balance to cancel:
+      //
+      //       balance outstanding -> it offsets, and no cash moves either way
+      //       nothing outstanding -> they genuinely owe us, and `refundMethod`
+      //                              decides whether that comes back as cash
+      //                              or as credit to spend next time
+      //
+      //     Paying the whole amount straight into `availableStoreCredit` got
+      //     the NET right (`unpaid - credit`) but the COMPOSITION wrong, and
+      //     the composition is what does the damage: the invoice still showed
+      //     its full balance, so `paySupplierInvoice` would take the full
+      //     amount in cash, while the credit sat around spendable on a
+      //     different document.
+      //
+      //     Cash is never earmarked to a line, so there is nothing to work out
+      //     per item - the invoice's outstanding balance is the only figure
+      //     that matters, and a partly paid invoice falls out of it for free.
+      //     Invoice 1,000 with 800 paid and a 300 credit: 200 cancels the
+      //     balance, 100 is real drawable value. Same shape as a short-close.
+      let appliedToInvoice = 0;
+      let creditApplicationTransaction = null;
+
+      if (!isCostIncrease) {
+        const outstanding: any = formatNumberToFixed(
+          invoice.grandTotal - (invoice.amountPaid || 0),
+          2,
+        );
+        appliedToInvoice = formatNumberToFixed(
+          Math.max(0, Math.min(totalNoteAmount, outstanding)),
+          2,
+        );
+      }
+
+      // The hook derives open / partially_settled / settled from this.
+      note.amountSettled = appliedToInvoice;
       await note.save({ session });
 
-      // 10. Update the Supplier's Tracking Buckets. A brand-new note is fully
-      //     open, so its whole amount is the delta:
-      //       debit note  -> we owe them more        -> totalUnpaidInvoices
-      //       credit note -> they owe us (as credit) -> availableStoreCredit
+      if (appliedToInvoice > 0) {
+        invoice.amountPaid = formatNumberToFixed(
+          (invoice.amountPaid || 0) + appliedToInvoice,
+          2,
+        );
+        invoice.paymentStatus = determinePaymentStatus(
+          invoice.amountPaid,
+          invoice.grandTotal,
+        );
+        await invoice.save({ session });
+
+        // A settlement with no cash behind it, traceable to the note it was
+        // drawn from - exactly how spending credit is recorded elsewhere, so
+        // `reverseFinancialTransaction` can walk it back.
+        [creditApplicationTransaction] = await FinancialTransaction.create(
+          [
+            {
+              transactionType: "expense",
+              amount: appliedToInvoice,
+              paymentMethod: "supplier_credit",
+              referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+              referenceId: invoice._id,
+              appliedCreditDocumentType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+              appliedCreditDocumentId: note._id,
+              description: `Credit note ${note.noteNumber} applied to invoice ${invoice.invoiceNumber}.`,
+              notes,
+              recordedBy: user._id,
+            },
+          ],
+          { session },
+        );
+      }
+
+      // 11. Supplier balances. The invoice delta covers whatever the credit
+      //     cancelled; the note's own contribution covers the rest - a debit
+      //     note's whole amount as a new payable, or a credit note's
+      //     remainder as store credit or as cash we are waiting on, which
+      //     `noteContribution()` decides from `refundMethod` so this can
+      //     never disagree with a full recompute.
+      const noteDelta = noteContribution(note);
       await syncSupplierBalances(
         invoice.supplierId,
-        isCostIncrease
-          ? { unpaidInvoices: totalNoteAmount }
-          : { storeCredit: totalNoteAmount },
+        {
+          unpaidInvoices:
+            invoiceUnpaidContribution(invoice) -
+            unpaidBefore +
+            noteDelta.unpaidInvoices,
+          storeCredit: noteDelta.storeCredit,
+          pendingRefunds: noteDelta.pendingRefunds,
+        },
         session,
       );
 
@@ -4324,14 +4551,481 @@ System creates FinancialTransaction -> referenceType: "DebitCreditNote", referen
 
 The Debit Note status changes to "paid".
 */
-      return res.status(200).json({
-        message: `Item cost adjusted. Generated ${noteType.toUpperCase()} Note ${note.noteNumber}.`,
-        data: {
-          note,
-          newWac,
-          cogsVarianceReported: formatNumberToFixed(cogsVariance, 2),
-        },
+      // Hand the figures back rather than responding from in here. Replying
+      // inside the callback answers BEFORE the commit, and a transient-error
+      // retry would then send a second time on the same request.
+      return {
+        note,
+        newWac,
+        cogsVarianceReported: formatNumberToFixed(cogsVariance, 2),
+        // What the credit cancelled on this invoice versus what is left over
+        // as drawable value, because the two mean different things to the
+        // admin: the first moved no cash, the second is owed.
+        appliedToInvoice,
+        remainder: formatNumberToFixed(totalNoteAmount - appliedToInvoice, 2),
+        storeCreditCreated: noteDelta.storeCredit,
+        cashRefundExpected: noteDelta.pendingRefunds,
+        creditApplicationTransaction,
+      };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: `Item cost adjusted. Generated ${result.note.type.toUpperCase()} note ${result.note.noteNumber}.`,
+      data: result,
+    });
+  },
+);
+
+// ============================================================================
+// SHORT-CLOSE A LINE
+// ============================================================================
+/**
+ * The supplier will never deliver the rest of a line: you ordered 10, 7 came,
+ * and the other 3 are not coming. Without this, the invoice sits at
+ * `partially-received` forever, and at `partially_paid` forever if anything was
+ * paid, because `determinePaymentStatus` compares against a grandTotal that
+ * still includes the 3 undelivered units.
+ *
+ * APPROVED INVOICES ONLY. On a draft or submitted invoice there is no liability
+ * yet, so the admin simply edits `orderedQuantity` down with
+ * `updateSupplierItem`. Once approved, `grandTotal` is what the supplier billed
+ * and never changes, so the correction has to live on another document.
+ *
+ * What this does:
+ *  1. Flags the line `isShortClosed`, which makes fulfillment treat it as done
+ *     at `receivedQuantity` and drops its undelivered units out of the freight
+ *     pool. The freight that was waiting for them can no longer be capitalised,
+ *     so it surfaces as `invoice.unallocatedShipping`.
+ *  2. Raises a CREDIT note for the goods value of the undelivered units (base
+ *     cost only: the freight shipped with the goods that did arrive, so it is
+ *     not credited back).
+ *  3. Applies that credit to THIS invoice, up to whatever is still outstanding
+ *     on it, which is what lets the document reach `paid`. The same
+ *     "apply first, spill the remainder" rule returns follow.
+ *
+ * `refundMethod` decides what happens to the remainder only:
+ *   - "supplier_credit" (default): spendable store credit on any future
+ *     invoice from this supplier.
+ *   - cash-like: the supplier pays it back. It is NOT counted as store credit
+ *     until the money lands, which `receiveCreditNoteRefund` records.
+ *
+ * It never changes what is offset against this invoice, because that part is
+ * simply not paying for goods that never came. A cash refund is only
+ * meaningful for value you already handed over, which is exactly the
+ * remainder: choosing cash on an unpaid invoice therefore does nothing, and
+ * that is correct.
+ *
+ * Stock is never touched, because these units never arrived.
+ */
+export const shortCloseSupplierItem = catchAsync(
+  async (req: Request, res: Response) => {
+    const { invoiceId, itemId } = req.params;
+    const { refundMethod, notes }: ShortCloseSupplierItemInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized action, Please log in", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const invoice =
+        await SupplierInvoice.findById(invoiceId).session(session);
+      if (!invoice) throw new AppError("Supplier invoice not found", 404);
+
+      if (invoice.status !== "approved") {
+        throw new AppError(
+          `Short-closing is only for approved invoices. This invoice is '${invoice.status}', so edit the ordered quantity directly instead.`,
+          400,
+        );
+      }
+
+      const item = invoice.items.find((i) => i._id.toString() === itemId);
+      if (!item) throw new AppError("Item not found in this invoice", 404);
+
+      if (item.isReturned) {
+        throw new AppError(
+          "This line is marked as returned, so there is nothing outstanding to close.",
+          400,
+        );
+      }
+      if (item.isShortClosed) {
+        throw new AppError("This line has already been short-closed.", 400);
+      }
+
+      const ordered = Number(item.orderedQuantity) || 0;
+      const received = Number(item.receivedQuantity) || 0;
+      const undelivered = ordered - received;
+
+      if (undelivered <= 0) {
+        throw new AppError(
+          "Nothing to short-close: this line has been received in full.",
+          400,
+        );
+      }
+
+      // Snapshot what this invoice owes BEFORE any change (see supplierBalance.service).
+      const unpaidBefore = invoiceUnpaidContribution(invoice);
+
+      // 1. Value of the goods that will never arrive. Base cost only: the
+      //    freight belonged to the shipment that did turn up, and the share
+      //    these units were holding becomes unallocated instead.
+      const unitCost = baseUnitCost(item);
+      const creditValue = formatNumberToFixed(unitCost * undelivered, 2);
+
+      if (creditValue <= 0) {
+        throw new AppError(
+          "The undelivered units carry no value to credit, so there is nothing to short-close.",
+          400,
+        );
+      }
+
+      // 2. Close the line.
+      item.isShortClosed = true;
+      item.shortClosedQuantity = undelivered;
+      item.shortClosedAt = new Date();
+
+      // 3. Credit note for the undelivered goods.
+      const note = new DebitCreditNote({
+        type: "credit",
+        cause: "short_close",
+        supplier: invoice.supplierId,
+        referenceInvoice: invoice._id,
+        items: [
+          {
+            product: item.product,
+            invoiceItemId: item._id,
+            quantityAffected: undelivered,
+            // The unit cost did not change here, the quantity did. So the
+            // "new" cost of these units is nil: they are not being paid for.
+            oldNetUnitCost: formatNumberToFixed(unitCost, 4),
+            newNetUnitCost: 0,
+            differencePerUnit: formatNumberToFixed(unitCost, 4),
+            lineTotalDifference: creditValue,
+          },
+        ],
+        totalAmount: creditValue,
+        // How the supplier makes good anything left after offsetting this
+        // invoice: spendable store credit, or money back.
+        refundMethod,
+        reason:
+          notes ||
+          `Short-closed ${undelivered} undelivered unit(s) on invoice ${invoice.invoiceNumber}`,
+        createdBy: user._id,
       });
+
+      // 4. Apply the credit to this invoice first, up to what is still owed.
+      const outstanding = formatNumberToFixed(
+        invoice.grandTotal - (invoice.amountPaid || 0),
+        2,
+      );
+      const appliedToInvoice = formatNumberToFixed(
+        Math.max(0, Math.min(creditValue, outstanding)),
+        2,
+      );
+      const spillover = formatNumberToFixed(creditValue - appliedToInvoice, 2);
+
+      // The hook derives open / partially_settled / settled from this.
+      note.amountSettled = appliedToInvoice;
+      await note.save({ session });
+
+      // Link the line to its note so a reopen can find exactly this one.
+      item.shortCloseNoteId = note._id;
+
+      let transaction = null;
+      if (appliedToInvoice > 0) {
+        invoice.amountPaid = formatNumberToFixed(
+          (invoice.amountPaid || 0) + appliedToInvoice,
+          2,
+        );
+
+        // A settlement with no cash behind it, traceable to the note it was
+        // drawn from, exactly how spending store credit is recorded elsewhere.
+        [transaction] = await FinancialTransaction.create(
+          [
+            {
+              transactionType: "expense",
+              amount: appliedToInvoice,
+              paymentMethod: "supplier_credit",
+              referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
+              referenceId: invoice._id,
+              appliedCreditDocumentType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+              appliedCreditDocumentId: note._id,
+              description: `Credit note ${note.noteNumber} applied to invoice ${invoice.invoiceNumber} for ${undelivered} undelivered unit(s).`,
+              notes,
+              recordedBy: user._id,
+            },
+          ],
+          { session },
+        );
+      }
+
+      // 5. Both statuses can resolve now.
+      invoice.fulfillmentStatus = determineSupplierInvoiceFulfillmentStatus(
+        invoice.items,
+      );
+      if (invoice.fulfillmentStatus === "received") {
+        invoice.fulfilledAt = new Date();
+      }
+      invoice.paymentStatus = determinePaymentStatus(
+        invoice.amountPaid,
+        invoice.grandTotal,
+      );
+
+      await invoice.save({ session });
+
+      // 6. Supplier balances. AP drops by whatever the credit settled. The
+      //    spillover only becomes spendable store credit when that is how the
+      //    supplier is making it good; if they are refunding cash it stays off
+      //    the balances until the money lands (receiveCreditNoteRefund).
+      //    The note is brand new, so its own contribution IS the delta: the
+      //    unspent remainder lands in store credit or in pending cash
+      //    depending on refundMethod. Read from noteContribution() so this can
+      //    never disagree with what derive mode would recompute.
+      const noteDelta = noteContribution(note);
+      await syncSupplierBalances(
+        invoice.supplierId,
+        {
+          unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
+          storeCredit: noteDelta.storeCredit,
+          pendingRefunds: noteDelta.pendingRefunds,
+        },
+        session,
+      );
+
+      return {
+        invoice,
+        creditNote: note,
+        undeliveredQuantity: undelivered,
+        creditValue,
+        appliedToInvoice,
+        refundMethod,
+        remainder: spillover,
+        storeCreditCreated: noteDelta.storeCredit,
+        cashRefundExpected: noteDelta.pendingRefunds,
+        unallocatedShipping: invoice.unallocatedShipping,
+        transaction,
+      };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: `Line short-closed. ${result.undeliveredQuantity} undelivered unit(s) credited.`,
+      data: result,
+    });
+  },
+);
+
+/**
+ * UNDO A SHORT-CLOSE RAISED IN ERROR.
+ * PATCH /supplierInvoices/:invoiceId/items/:itemId/reopen-short-close
+ *
+ * The admin closed a line as "never arriving" and was wrong - the goods are
+ * coming after all, or they picked the wrong line. This is NOT the way to
+ * correct a short-close whose NUMBERS were wrong: amounts are corrected by
+ * raising another note, never by rewriting one. This says the event itself
+ * never happened.
+ *
+ * WHY THE NOTE IS VOIDED AND NOT DELETED. `noteNumber` comes from a counter,
+ * so deleting leaves a gap in a numbered sequence issued against a supplier -
+ * exactly what an audit looks for, and indistinguishable from a note that was
+ * issued and then hidden. A voided note says "this number exists, and it is
+ * void". It contributes 0 to every balance, because `noteContribution()` and
+ * the aggregations in `computeSupplierBalances()` both count only `open` /
+ * `partially_settled` notes.
+ *
+ * WHY THE LEDGER ROW MUST BE REVERSED FIRST, by the admin, rather than here.
+ * If the credit was applied to this invoice, a `FinancialTransaction` recorded
+ * that settlement, and the ledger is append-only: the way to undo a row is
+ * `POST /financialTransactions/:transactionId/reverse`, which writes the
+ * mirror row and walks back the invoice, the note and the balances. Doing it
+ * implicitly here would hide a ledger movement inside an inventory endpoint,
+ * and would duplicate logic that already exists and is already audited. So
+ * this handler refuses while anything is settled, and names the row to
+ * reverse.
+ *
+ * Once the line is reopened its undelivered units rejoin the freight pool
+ * automatically: `openQuantity()` counts them again, so freight that had
+ * surfaced as `unallocatedShipping` becomes allocatable to them. That works
+ * only because `unallocatedShipping` is derived and was never committed.
+ */
+export const reopenShortClosedItem = catchAsync(
+  async (req: Request, res: Response) => {
+    const { invoiceId, itemId } = req.params;
+    const { notes }: ReopenShortClosedItemInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized action, Please log in", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const invoice =
+        await SupplierInvoice.findById(invoiceId).session(session);
+      if (!invoice) throw new AppError("Supplier invoice not found", 404);
+
+      const item = invoice.items.find((i) => i._id.toString() === itemId);
+      if (!item) throw new AppError("Item not found in this invoice", 404);
+
+      if (!item.isShortClosed) {
+        throw new AppError("This line is not short-closed.", 400);
+      }
+
+      // Snapshot before anything moves (see supplierBalance.service).
+      const unpaidBefore = invoiceUnpaidContribution(invoice);
+
+      // The note the short-close raised. Older lines closed before
+      // `shortCloseNoteId` existed have no link; there is nothing to void for
+      // them, so the line is simply reopened.
+      let note = null;
+      let noteCreditBefore = 0;
+      let notePendingBefore = 0;
+
+      if (item.shortCloseNoteId) {
+        note = await DebitCreditNote.findById(item.shortCloseNoteId).session(
+          session,
+        );
+
+        if (note && note.status !== "voided") {
+          const settled = note.amountSettled || 0;
+
+          if (settled > 0) {
+            // A short-close note usually carries TWO SETTLEMENTS THAT MEAN
+            // DIFFERENT THINGS, and the admin has to be able to tell them
+            // apart before undoing anything. Invoice of 1,000 with 800 paid
+            // and 300 of goods never delivered:
+            //
+            //   1. $200 applied to THIS invoice - the outstanding balance.
+            //      No cash ever moved; this only cancelled what was still
+            //      owed. Reversing it makes this invoice owe $200 again.
+            //   2. $100 of spillover, which is value already paid for in
+            //      cash. Spent on ANOTHER invoice, reversing it reopens a debt
+            //      on a document that looks settled today; handed back by the
+            //      supplier, reversing it means that cash has to go to them
+            //      again. Either way it is the row worth warning about: the
+            //      garage drew $100 the supplier turns out never to have owed.
+            //
+            // So every live row is listed with its amount and what it settled,
+            // instead of handing back whichever one findOne happened to pick.
+            //
+            // BOTH KINDS HAVE TO BE QUERIED, because they name the note on
+            // opposite sides of the row. Credit SPENT names it in
+            // `appliedCreditDocumentId` - the source it was drawn from, with
+            // `referenceId` pointing at the invoice it settled. A cash refund
+            // RECEIVED against the note (receiveCreditNoteRefund) names it in
+            // `referenceId`, because the note itself is what was settled, and
+            // sets no `appliedCreditDocumentId` at all. Matching one field
+            // only lists part of the settlement and silently omits the rest,
+            // which is the very thing this itemisation exists to prevent.
+            const liveRows = await FinancialTransaction.find({
+              reversedByTransaction: { $exists: false },
+              $or: [
+                { appliedCreditDocumentId: note._id },
+                {
+                  referenceType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
+                  referenceId: note._id,
+                },
+              ],
+            })
+              .select("_id amount transactionType referenceType referenceId")
+              .lean()
+              .session(session);
+
+            const otherInvoiceIds = liveRows
+              .filter(
+                (r: any) =>
+                  r.referenceType === MODEL_NAMES.SUPPLIER_INVOICE &&
+                  String(r.referenceId) !== String(invoice._id),
+              )
+              .map((r: any) => r.referenceId);
+
+            const referenced = otherInvoiceIds.length
+              ? await SupplierInvoice.find({ _id: { $in: otherInvoiceIds } })
+                  .select("invoiceNumber")
+                  .lean()
+                  .session(session)
+              : [];
+            const numberById = new Map(
+              referenced.map((inv: any) => [
+                String(inv._id),
+                inv.invoiceNumber,
+              ]),
+            );
+
+            // Branch on referenceType FIRST: a refund row points at the note,
+            // so treating "not this invoice" as "another invoice" would print
+            // the note's id where an invoice number belongs.
+            const lines = liveRows.map((r: any) => {
+              let what: string;
+              if (
+                r.referenceType === MODEL_NAMES.DEBIT_CREDIT_NOTE &&
+                String(r.referenceId) === String(note!._id)
+              ) {
+                what = `cash the supplier refunded against note ${note!.noteNumber}; reversing it puts that money back on their account, so it has to be returned to them`;
+              } else if (String(r.referenceId) === String(invoice._id)) {
+                what = `closed out this invoice (${invoice.invoiceNumber}); no cash moved, reversing it makes this invoice owe $${r.amount} again`;
+              } else {
+                what = `spent as credit on invoice ${numberById.get(String(r.referenceId)) || r.referenceId}; reversing it makes THAT invoice owe $${r.amount} again`;
+              }
+              return `  - $${r.amount}: ${what}. POST /financialTransactions/${r._id}/reverse`;
+            });
+
+            throw new AppError(
+              `Cannot reopen this line: $${settled} of credit note ${note.noteNumber} has already been settled. Reverse each of these first, then reopen:\n${
+                lines.join("\n") ||
+                "  (no live transaction found - it may already be reversed; check the note's amountSettled)"
+              }`,
+              400,
+            );
+          }
+
+          noteCreditBefore = noteContribution(note).storeCredit;
+          notePendingBefore = noteContribution(note).pendingRefunds;
+
+          note.status = "voided";
+          note.reason =
+            `${note.reason || ""}\n[VOIDED] Short-close reopened${notes ? `: ${notes}` : ""}`.trim();
+          await note.save({ session });
+        }
+      }
+
+      // Reopen the line. The ordered quantity was never touched by the
+      // short-close, so there is nothing to restore there.
+      item.isShortClosed = false;
+      item.shortClosedQuantity = 0;
+      item.shortClosedAt = undefined;
+      item.shortCloseNoteId = undefined;
+
+      // Both statuses go back to reflecting an outstanding line.
+      invoice.fulfillmentStatus = determineSupplierInvoiceFulfillmentStatus(
+        invoice.items,
+      );
+      if (invoice.fulfillmentStatus !== "received") {
+        invoice.fulfilledAt = undefined;
+      }
+      invoice.paymentStatus = determinePaymentStatus(
+        invoice.amountPaid,
+        invoice.grandTotal,
+      );
+
+      await invoice.save({ session });
+
+      // Voiding the note withdraws whatever it was still contributing.
+      const noteAfter = note
+        ? noteContribution(note)
+        : { storeCredit: 0, pendingRefunds: 0 };
+
+      await syncSupplierBalances(
+        invoice.supplierId,
+        {
+          unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
+          storeCredit: noteAfter.storeCredit - noteCreditBefore,
+          pendingRefunds: noteAfter.pendingRefunds - notePendingBefore,
+        },
+        session,
+      );
+
+      return { invoice, voidedNote: note };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Short-close reopened; the line is outstanding again.",
+      data: { data: result },
     });
   },
 );
@@ -6498,455 +7192,3 @@ The Debit Note status changes to "paid".
 //     }
 //   },
 // );
-
-// ============================================================================
-// SHORT-CLOSE A LINE
-// ============================================================================
-/**
- * The supplier will never deliver the rest of a line: you ordered 10, 7 came,
- * and the other 3 are not coming. Without this, the invoice sits at
- * `partially-received` forever, and at `partially_paid` forever if anything was
- * paid, because `determinePaymentStatus` compares against a grandTotal that
- * still includes the 3 undelivered units.
- *
- * APPROVED INVOICES ONLY. On a draft or submitted invoice there is no liability
- * yet, so the admin simply edits `orderedQuantity` down with
- * `updateSupplierItem`. Once approved, `grandTotal` is what the supplier billed
- * and never changes, so the correction has to live on another document.
- *
- * What this does:
- *  1. Flags the line `isShortClosed`, which makes fulfillment treat it as done
- *     at `receivedQuantity` and drops its undelivered units out of the freight
- *     pool. The freight that was waiting for them can no longer be capitalised,
- *     so it surfaces as `invoice.unallocatedShipping`.
- *  2. Raises a CREDIT note for the goods value of the undelivered units (base
- *     cost only: the freight shipped with the goods that did arrive, so it is
- *     not credited back).
- *  3. Applies that credit to THIS invoice, up to whatever is still outstanding
- *     on it, which is what lets the document reach `paid`. The same
- *     "apply first, spill the remainder" rule returns follow.
- *
- * `refundMethod` decides what happens to the remainder only:
- *   - "supplier_credit" (default): spendable store credit on any future
- *     invoice from this supplier.
- *   - cash-like: the supplier pays it back. It is NOT counted as store credit
- *     until the money lands, which `receiveCreditNoteRefund` records.
- *
- * It never changes what is offset against this invoice, because that part is
- * simply not paying for goods that never came. A cash refund is only
- * meaningful for value you already handed over, which is exactly the
- * remainder: choosing cash on an unpaid invoice therefore does nothing, and
- * that is correct.
- *
- * Stock is never touched, because these units never arrived.
- */
-export const shortCloseSupplierItem = catchAsync(
-  async (req: Request, res: Response) => {
-    const { invoiceId, itemId } = req.params;
-    const { refundMethod, notes }: ShortCloseSupplierItemInput = req.body;
-    const user = req.user;
-    if (!user) throw new AppError("Unauthorized action, Please log in", 401);
-
-    const result = await runTransactionWithRetry(async (session) => {
-      const invoice =
-        await SupplierInvoice.findById(invoiceId).session(session);
-      if (!invoice) throw new AppError("Supplier invoice not found", 404);
-
-      if (invoice.status !== "approved") {
-        throw new AppError(
-          `Short-closing is only for approved invoices. This invoice is '${invoice.status}', so edit the ordered quantity directly instead.`,
-          400,
-        );
-      }
-
-      const item = invoice.items.find((i) => i._id.toString() === itemId);
-      if (!item) throw new AppError("Item not found in this invoice", 404);
-
-      if (item.isReturned) {
-        throw new AppError(
-          "This line is marked as returned, so there is nothing outstanding to close.",
-          400,
-        );
-      }
-      if (item.isShortClosed) {
-        throw new AppError("This line has already been short-closed.", 400);
-      }
-
-      const ordered = Number(item.orderedQuantity) || 0;
-      const received = Number(item.receivedQuantity) || 0;
-      const undelivered = ordered - received;
-
-      if (undelivered <= 0) {
-        throw new AppError(
-          "Nothing to short-close: this line has been received in full.",
-          400,
-        );
-      }
-
-      // Snapshot what this invoice owes BEFORE any change (see supplierBalance.service).
-      const unpaidBefore = invoiceUnpaidContribution(invoice);
-
-      // 1. Value of the goods that will never arrive. Base cost only: the
-      //    freight belonged to the shipment that did turn up, and the share
-      //    these units were holding becomes unallocated instead.
-      const unitCost = baseUnitCost(item);
-      const creditValue = formatNumberToFixed(unitCost * undelivered, 2);
-
-      if (creditValue <= 0) {
-        throw new AppError(
-          "The undelivered units carry no value to credit, so there is nothing to short-close.",
-          400,
-        );
-      }
-
-      // 2. Close the line.
-      item.isShortClosed = true;
-      item.shortClosedQuantity = undelivered;
-      item.shortClosedAt = new Date();
-
-      // 3. Credit note for the undelivered goods.
-      const note = new DebitCreditNote({
-        type: "credit",
-        supplier: invoice.supplierId,
-        referenceInvoice: invoice._id,
-        items: [
-          {
-            product: item.product,
-            invoiceItemId: item._id,
-            quantityAffected: undelivered,
-            // The unit cost did not change here, the quantity did. So the
-            // "new" cost of these units is nil: they are not being paid for.
-            oldNetUnitCost: formatNumberToFixed(unitCost, 4),
-            newNetUnitCost: 0,
-            differencePerUnit: formatNumberToFixed(unitCost, 4),
-            lineTotalDifference: creditValue,
-          },
-        ],
-        totalAmount: creditValue,
-        // How the supplier makes good anything left after offsetting this
-        // invoice: spendable store credit, or money back.
-        refundMethod,
-        reason:
-          notes ||
-          `Short-closed ${undelivered} undelivered unit(s) on invoice ${invoice.invoiceNumber}`,
-        createdBy: user._id,
-      });
-
-      // 4. Apply the credit to this invoice first, up to what is still owed.
-      const outstanding = formatNumberToFixed(
-        invoice.grandTotal - (invoice.amountPaid || 0),
-        2,
-      );
-      const appliedToInvoice = formatNumberToFixed(
-        Math.max(0, Math.min(creditValue, outstanding)),
-        2,
-      );
-      const spillover = formatNumberToFixed(creditValue - appliedToInvoice, 2);
-
-      // The hook derives open / partially_settled / settled from this.
-      note.amountSettled = appliedToInvoice;
-      await note.save({ session });
-
-      // Link the line to its note so a reopen can find exactly this one.
-      item.shortCloseNoteId = note._id;
-
-      let transaction = null;
-      if (appliedToInvoice > 0) {
-        invoice.amountPaid = formatNumberToFixed(
-          (invoice.amountPaid || 0) + appliedToInvoice,
-          2,
-        );
-
-        // A settlement with no cash behind it, traceable to the note it was
-        // drawn from, exactly how spending store credit is recorded elsewhere.
-        [transaction] = await FinancialTransaction.create(
-          [
-            {
-              transactionType: "expense",
-              amount: appliedToInvoice,
-              paymentMethod: "supplier_credit",
-              referenceType: MODEL_NAMES.SUPPLIER_INVOICE,
-              referenceId: invoice._id,
-              appliedCreditDocumentType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
-              appliedCreditDocumentId: note._id,
-              description: `Credit note ${note.noteNumber} applied to invoice ${invoice.invoiceNumber} for ${undelivered} undelivered unit(s).`,
-              notes,
-              recordedBy: user._id,
-            },
-          ],
-          { session },
-        );
-      }
-
-      // 5. Both statuses can resolve now.
-      invoice.fulfillmentStatus = determineSupplierInvoiceFulfillmentStatus(
-        invoice.items,
-      );
-      if (invoice.fulfillmentStatus === "received") {
-        invoice.fulfilledAt = new Date();
-      }
-      invoice.paymentStatus = determinePaymentStatus(
-        invoice.amountPaid,
-        invoice.grandTotal,
-      );
-
-      await invoice.save({ session });
-
-      // 6. Supplier balances. AP drops by whatever the credit settled. The
-      //    spillover only becomes spendable store credit when that is how the
-      //    supplier is making it good; if they are refunding cash it stays off
-      //    the balances until the money lands (receiveCreditNoteRefund).
-      //    The note is brand new, so its own contribution IS the delta: the
-      //    unspent remainder lands in store credit or in pending cash
-      //    depending on refundMethod. Read from noteContribution() so this can
-      //    never disagree with what derive mode would recompute.
-      const noteDelta = noteContribution(note);
-      await syncSupplierBalances(
-        invoice.supplierId,
-        {
-          unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
-          storeCredit: noteDelta.storeCredit,
-          pendingRefunds: noteDelta.pendingRefunds,
-        },
-        session,
-      );
-
-      return {
-        invoice,
-        creditNote: note,
-        undeliveredQuantity: undelivered,
-        creditValue,
-        appliedToInvoice,
-        refundMethod,
-        remainder: spillover,
-        storeCreditCreated: noteDelta.storeCredit,
-        cashRefundExpected: noteDelta.pendingRefunds,
-        unallocatedShipping: invoice.unallocatedShipping,
-        transaction,
-      };
-    });
-
-    return res.status(200).json({
-      status: "success",
-      message: `Line short-closed. ${result.undeliveredQuantity} undelivered unit(s) credited.`,
-      data: result,
-    });
-  },
-);
-
-/**
- * UNDO A SHORT-CLOSE RAISED IN ERROR.
- * PATCH /supplierInvoices/:invoiceId/items/:itemId/reopen-short-close
- *
- * The admin closed a line as "never arriving" and was wrong - the goods are
- * coming after all, or they picked the wrong line. This is NOT the way to
- * correct a short-close whose NUMBERS were wrong: amounts are corrected by
- * raising another note, never by rewriting one. This says the event itself
- * never happened.
- *
- * WHY THE NOTE IS VOIDED AND NOT DELETED. `noteNumber` comes from a counter,
- * so deleting leaves a gap in a numbered sequence issued against a supplier -
- * exactly what an audit looks for, and indistinguishable from a note that was
- * issued and then hidden. A voided note says "this number exists, and it is
- * void". It contributes 0 to every balance, because `noteContribution()` and
- * the aggregations in `computeSupplierBalances()` both count only `open` /
- * `partially_settled` notes.
- *
- * WHY THE LEDGER ROW MUST BE REVERSED FIRST, by the admin, rather than here.
- * If the credit was applied to this invoice, a `FinancialTransaction` recorded
- * that settlement, and the ledger is append-only: the way to undo a row is
- * `POST /financialTransactions/:transactionId/reverse`, which writes the
- * mirror row and walks back the invoice, the note and the balances. Doing it
- * implicitly here would hide a ledger movement inside an inventory endpoint,
- * and would duplicate logic that already exists and is already audited. So
- * this handler refuses while anything is settled, and names the row to
- * reverse.
- *
- * Once the line is reopened its undelivered units rejoin the freight pool
- * automatically: `openQuantity()` counts them again, so freight that had
- * surfaced as `unallocatedShipping` becomes allocatable to them. That works
- * only because `unallocatedShipping` is derived and was never committed.
- */
-export const reopenShortClosedItem = catchAsync(
-  async (req: Request, res: Response) => {
-    const { invoiceId, itemId } = req.params;
-    const { notes }: ReopenShortClosedItemInput = req.body;
-    const user = req.user;
-    if (!user) throw new AppError("Unauthorized action, Please log in", 401);
-
-    const result = await runTransactionWithRetry(async (session) => {
-      const invoice =
-        await SupplierInvoice.findById(invoiceId).session(session);
-      if (!invoice) throw new AppError("Supplier invoice not found", 404);
-
-      const item = invoice.items.find((i) => i._id.toString() === itemId);
-      if (!item) throw new AppError("Item not found in this invoice", 404);
-
-      if (!item.isShortClosed) {
-        throw new AppError("This line is not short-closed.", 400);
-      }
-
-      // Snapshot before anything moves (see supplierBalance.service).
-      const unpaidBefore = invoiceUnpaidContribution(invoice);
-
-      // The note the short-close raised. Older lines closed before
-      // `shortCloseNoteId` existed have no link; there is nothing to void for
-      // them, so the line is simply reopened.
-      let note = null;
-      let noteCreditBefore = 0;
-      let notePendingBefore = 0;
-
-      if (item.shortCloseNoteId) {
-        note = await DebitCreditNote.findById(item.shortCloseNoteId).session(
-          session,
-        );
-
-        if (note && note.status !== "voided") {
-          const settled = note.amountSettled || 0;
-
-          if (settled > 0) {
-            // A short-close note usually carries TWO SETTLEMENTS THAT MEAN
-            // DIFFERENT THINGS, and the admin has to be able to tell them
-            // apart before undoing anything. Invoice of 1,000 with 800 paid
-            // and 300 of goods never delivered:
-            //
-            //   1. $200 applied to THIS invoice - the outstanding balance.
-            //      No cash ever moved; this only cancelled what was still
-            //      owed. Reversing it makes this invoice owe $200 again.
-            //   2. $100 of spillover, which is value already paid for in
-            //      cash. Spent on ANOTHER invoice, reversing it reopens a debt
-            //      on a document that looks settled today; handed back by the
-            //      supplier, reversing it means that cash has to go to them
-            //      again. Either way it is the row worth warning about: the
-            //      garage drew $100 the supplier turns out never to have owed.
-            //
-            // So every live row is listed with its amount and what it settled,
-            // instead of handing back whichever one findOne happened to pick.
-            //
-            // BOTH KINDS HAVE TO BE QUERIED, because they name the note on
-            // opposite sides of the row. Credit SPENT names it in
-            // `appliedCreditDocumentId` - the source it was drawn from, with
-            // `referenceId` pointing at the invoice it settled. A cash refund
-            // RECEIVED against the note (receiveCreditNoteRefund) names it in
-            // `referenceId`, because the note itself is what was settled, and
-            // sets no `appliedCreditDocumentId` at all. Matching one field
-            // only lists part of the settlement and silently omits the rest,
-            // which is the very thing this itemisation exists to prevent.
-            const liveRows = await FinancialTransaction.find({
-              reversedByTransaction: { $exists: false },
-              $or: [
-                { appliedCreditDocumentId: note._id },
-                {
-                  referenceType: MODEL_NAMES.DEBIT_CREDIT_NOTE,
-                  referenceId: note._id,
-                },
-              ],
-            })
-              .select("_id amount transactionType referenceType referenceId")
-              .lean()
-              .session(session);
-
-            const otherInvoiceIds = liveRows
-              .filter(
-                (r: any) =>
-                  r.referenceType === MODEL_NAMES.SUPPLIER_INVOICE &&
-                  String(r.referenceId) !== String(invoice._id),
-              )
-              .map((r: any) => r.referenceId);
-
-            const referenced = otherInvoiceIds.length
-              ? await SupplierInvoice.find({ _id: { $in: otherInvoiceIds } })
-                  .select("invoiceNumber")
-                  .lean()
-                  .session(session)
-              : [];
-            const numberById = new Map(
-              referenced.map((inv: any) => [
-                String(inv._id),
-                inv.invoiceNumber,
-              ]),
-            );
-
-            // Branch on referenceType FIRST: a refund row points at the note,
-            // so treating "not this invoice" as "another invoice" would print
-            // the note's id where an invoice number belongs.
-            const lines = liveRows.map((r: any) => {
-              let what: string;
-              if (
-                r.referenceType === MODEL_NAMES.DEBIT_CREDIT_NOTE &&
-                String(r.referenceId) === String(note!._id)
-              ) {
-                what = `cash the supplier refunded against note ${note!.noteNumber}; reversing it puts that money back on their account, so it has to be returned to them`;
-              } else if (String(r.referenceId) === String(invoice._id)) {
-                what = `closed out this invoice (${invoice.invoiceNumber}); no cash moved, reversing it makes this invoice owe $${r.amount} again`;
-              } else {
-                what = `spent as credit on invoice ${numberById.get(String(r.referenceId)) || r.referenceId}; reversing it makes THAT invoice owe $${r.amount} again`;
-              }
-              return `  - $${r.amount}: ${what}. POST /financialTransactions/${r._id}/reverse`;
-            });
-
-            throw new AppError(
-              `Cannot reopen this line: $${settled} of credit note ${note.noteNumber} has already been settled. Reverse each of these first, then reopen:\n${
-                lines.join("\n") ||
-                "  (no live transaction found - it may already be reversed; check the note's amountSettled)"
-              }`,
-              400,
-            );
-          }
-
-          noteCreditBefore = noteContribution(note).storeCredit;
-          notePendingBefore = noteContribution(note).pendingRefunds;
-
-          note.status = "voided";
-          note.reason =
-            `${note.reason || ""}\n[VOIDED] Short-close reopened${notes ? `: ${notes}` : ""}`.trim();
-          await note.save({ session });
-        }
-      }
-
-      // Reopen the line. The ordered quantity was never touched by the
-      // short-close, so there is nothing to restore there.
-      item.isShortClosed = false;
-      item.shortClosedQuantity = 0;
-      item.shortClosedAt = undefined;
-      item.shortCloseNoteId = undefined;
-
-      // Both statuses go back to reflecting an outstanding line.
-      invoice.fulfillmentStatus = determineSupplierInvoiceFulfillmentStatus(
-        invoice.items,
-      );
-      if (invoice.fulfillmentStatus !== "received") {
-        invoice.fulfilledAt = undefined;
-      }
-      invoice.paymentStatus = determinePaymentStatus(
-        invoice.amountPaid,
-        invoice.grandTotal,
-      );
-
-      await invoice.save({ session });
-
-      // Voiding the note withdraws whatever it was still contributing.
-      const noteAfter = note
-        ? noteContribution(note)
-        : { storeCredit: 0, pendingRefunds: 0 };
-
-      await syncSupplierBalances(
-        invoice.supplierId,
-        {
-          unpaidInvoices: invoiceUnpaidContribution(invoice) - unpaidBefore,
-          storeCredit: noteAfter.storeCredit - noteCreditBefore,
-          pendingRefunds: noteAfter.pendingRefunds - notePendingBefore,
-        },
-        session,
-      );
-
-      return { invoice, voidedNote: note };
-    });
-
-    return res.status(200).json({
-      status: "success",
-      message: "Short-close reopened; the line is outstanding again.",
-      data: { data: result },
-    });
-  },
-);

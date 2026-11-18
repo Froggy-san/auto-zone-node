@@ -38,12 +38,65 @@ export type NoteSettlementStatus = (typeof NOTE_SETTLEMENT_STATUSES)[number];
 export const NOTE_TYPES = ["debit", "credit"] as const;
 export type NoteType = (typeof NOTE_TYPES)[number];
 
+/**
+ * WHY a note exists, which is NOT the same question as `type`.
+ *
+ * `type` says which way the money moves (debit = we owe more, credit = we owe
+ * less). `cause` says what happened, and the two are independent: a
+ * short-close and a price drop are both credits, but they mean completely
+ * different things to the line they describe.
+ *
+ *   price_adjustment - the UNIT COST was wrong. `differencePerUnit` is a
+ *     delta against the previous effective cost, so these notes compose:
+ *     `adjustSupplierItemCost` sums them to work out what the line currently
+ *     costs before applying the next correction.
+ *
+ *   short_close - the QUANTITY was wrong; undelivered units were credited
+ *     out. `differencePerUnit` here is the WHOLE unit cost (those units went
+ *     from costing something to costing nothing), and `newNetUnitCost` is 0.
+ *     It is NOT a delta against the line's price and must never be summed
+ *     into one - doing so drove the effective unit cost to roughly zero and
+ *     made the next price adjustment compute a variance the size of the full
+ *     cost, in the wrong direction.
+ *
+ * Read it as `{ $ne: "short_close" }` rather than `=== "price_adjustment"`:
+ * notes written before this field existed have no value stored, and schema
+ * defaults do not apply retroactively to documents already in the database.
+ */
+export const NOTE_CAUSES = ["price_adjustment", "short_close"] as const;
+export type NoteCause = (typeof NOTE_CAUSES)[number];
+
+/**
+ * WHOSE mistake or decision put this note here - a third independent axis
+ * from `type` (which way the money moves) and `cause` (what kind of event).
+ *
+ *   supplier_issued - the supplier re-priced, overbilled, or failed to
+ *     deliver. The note mirrors a document they issued or owe us, so their
+ *     books should already show the matching figure.
+ *
+ *   entry_error - WE keyed the line wrong, and only found out after the
+ *     invoice was paid or the goods were sold. At that point our mistake has
+ *     become a genuine obligation - we overpaid, or we costed stock wrongly -
+ *     so a note is the correct instrument and not a consolation prize. But
+ *     the supplier does NOT yet know about it: nothing passed between the
+ *     parties, so their books show nothing, and somebody has to go and agree
+ *     it with them.
+ *
+ * That difference is the whole point of storing it. It answers "which notes
+ * are still unconfirmed by the supplier?", which is exactly the question a
+ * statement reconciliation asks. It changes no arithmetic.
+ */
+export const NOTE_ORIGINS = ["supplier_issued", "entry_error"] as const;
+export type NoteOrigin = (typeof NOTE_ORIGINS)[number];
+
 //! This schema is for both debit and credit notes. The 'type' field will distinguish between the two.
 //! It's used to adjust the cost of items on a supplier invoice, either increasing (debit) or decreasing (credit) the total amount owed to the supplier.
 //! The original invoice's grandTotal is NEVER changed after approval — the note carries the difference.
 export interface IDebitCreditNote extends Document {
   noteNumber: string; // e.g., "CN-2026-0004" or "DN-2026-0011"
   type: NoteType;
+  cause: NoteCause; // see NOTE_CAUSES: why, as opposed to which direction
+  origin: NoteOrigin; // see NOTE_ORIGINS: whose mistake, and who knows about it
   supplier: Types.ObjectId;
   referenceInvoice: Types.ObjectId; // The closed invoice this note is fixing
 
@@ -106,6 +159,21 @@ const debitCreditNoteSchema = new Schema<IDebitCreditNote>(
     type: {
       type: String,
       enum: NOTE_TYPES,
+      required: true,
+    },
+    cause: {
+      type: String,
+      enum: NOTE_CAUSES,
+      default: "price_adjustment",
+      required: true,
+    },
+    // Defaults to supplier_issued because that is the ordinary case, and
+    // because a short-close is one too: the supplier is the one who failed to
+    // deliver, and they have to agree to credit the undelivered units.
+    origin: {
+      type: String,
+      enum: NOTE_ORIGINS,
+      default: "supplier_issued",
       required: true,
     },
     supplier: {
