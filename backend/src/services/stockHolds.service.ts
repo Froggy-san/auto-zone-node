@@ -10,8 +10,12 @@ import { StockAdjustment } from "../models/stockAdjustment.model";
  *
  *   - a DRAFT `SupplierReturn` - units picked to go back to a supplier, not
  *     yet shipped, so still counted in `Product.stock`.
- *   - a PENDING_APPROVAL `StockAdjustment` with a negative line - units
- *     reported missing, not yet written off.
+ *   - an OPEN `StockAdjustment` (draft or pending_approval) with a negative
+ *     line - units reported missing, not yet written off. Draft counts too:
+ *     a count sheet saved for later has picked out the same units as one sent
+ *     for approval, and leaving drafts out would have re-opened the very
+ *     blind spot this file exists to close the moment `draft` became
+ *     reachable through the API.
  *
  * Both are claims on the same shelf, and neither used to be able to see the
  * other: 10 units could be committed to a draft return AND a pending
@@ -78,10 +82,12 @@ export async function getDraftReturnHolds(
 }
 
 /**
- * Units held by adjustments awaiting approval. Only the NEGATIVE lines: a
- * pending increase promises nothing and takes nothing off the shelf.
+ * Units held by adjustments that have not been settled either way. Only the
+ * NEGATIVE lines: an increase promises nothing and takes nothing off the
+ * shelf. `completed` is excluded because it has already moved the stock, and
+ * `canceled` because it never will.
  */
-export async function getPendingAdjustmentHolds(
+export async function getOpenAdjustmentHolds(
   productIds: string[],
   session?: mongoose.mongo.ClientSession,
   excludeAdjustmentId?: mongoose.Types.ObjectId | string,
@@ -90,7 +96,7 @@ export async function getPendingAdjustmentHolds(
   if (!productIds.length) return holds;
 
   const filter: Record<string, any> = {
-    status: "pending_approval",
+    status: { $in: ["draft", "pending_approval"] },
     "items.product": { $in: productIds },
   };
   if (excludeAdjustmentId) filter._id = { $ne: excludeAdjustmentId };
@@ -122,7 +128,7 @@ export async function getStockHolds(
 ): Promise<StockHolds> {
   const [returnHolds, adjustmentHolds] = await Promise.all([
     getDraftReturnHolds(productIds, session, options.excludeReturnId),
-    getPendingAdjustmentHolds(productIds, session, options.excludeAdjustmentId),
+    getOpenAdjustmentHolds(productIds, session, options.excludeAdjustmentId),
   ]);
 
   const merged: StockHolds = new Map(returnHolds);

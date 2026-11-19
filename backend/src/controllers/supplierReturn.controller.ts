@@ -25,7 +25,7 @@ import {
 } from "../services/supplierBalance.service";
 import { updateProductsStock, UpdateStock } from "./product.controller";
 import {
-  getPendingAdjustmentHolds,
+  getOpenAdjustmentHolds,
   mergeHolds,
 } from "../services/stockHolds.service";
 import { baseUnitCost } from "../services/invoiceShipping.service";
@@ -257,14 +257,15 @@ export const createSupplierReturn = catchAsync(
         });
       });
 
-      // A DRAFT RETURN IS NOT THE ONLY CLAIM ON THE SHELF. An adjustment
-      // awaiting approval has reported units missing that are still counted
-      // in `Product.stock`, and the two features could not see each other:
-      // the same 10 units could be committed to a draft return AND a pending
-      // write-off, and whichever was confirmed second failed at commit time.
+      // A DRAFT RETURN IS NOT THE ONLY CLAIM ON THE SHELF. An open stock
+      // adjustment (a draft count sheet, or one awaiting approval) has
+      // reported units missing that are still counted in `Product.stock`,
+      // and the two features could not see each other: the same 10 units
+      // could be committed to a draft return AND a write-off, and whichever
+      // was confirmed second failed at commit time.
       mergeHolds(
         draftedProductsMap,
-        await getPendingAdjustmentHolds(uniqueProductIds, session),
+        await getOpenAdjustmentHolds(uniqueProductIds, session),
       );
 
       let subTotalRefund = 0;
@@ -619,14 +620,15 @@ export const updateSupplierReturn = catchAsync(
         });
       });
 
-      // A DRAFT RETURN IS NOT THE ONLY CLAIM ON THE SHELF. An adjustment
-      // awaiting approval has reported units missing that are still counted
-      // in `Product.stock`, and the two features could not see each other:
-      // the same 10 units could be committed to a draft return AND a pending
-      // write-off, and whichever was confirmed second failed at commit time.
+      // A DRAFT RETURN IS NOT THE ONLY CLAIM ON THE SHELF. An open stock
+      // adjustment (a draft count sheet, or one awaiting approval) has
+      // reported units missing that are still counted in `Product.stock`,
+      // and the two features could not see each other: the same 10 units
+      // could be committed to a draft return AND a write-off, and whichever
+      // was confirmed second failed at commit time.
       mergeHolds(
         draftedProductsMap,
-        await getPendingAdjustmentHolds(uniqueProductIds, session),
+        await getOpenAdjustmentHolds(uniqueProductIds, session),
       );
 
       let subTotalRefund = 0;

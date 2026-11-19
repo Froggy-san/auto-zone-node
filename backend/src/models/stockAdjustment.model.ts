@@ -96,6 +96,18 @@ export interface IStockAdjustment extends Document {
   adjustedBy: mongoose.Types.ObjectId; // The user who reported it
   approvedBy?: mongoose.Types.ObjectId; // The manager who approved the write-off
   approvedAt?: Date;
+  /** When it left `draft` and went in front of an approver. */
+  submittedAt?: Date;
+  /**
+   * WHO KILLED IT, and why. A cancel is not a delete: the claim was made and
+   * someone decided against it, and that decision is the audit trail - "40
+   * brake pads reported missing, rejected by X" is exactly what a stock loss
+   * review needs to see. A deleted document says nothing at all, and the
+   * number would be missing from the ADJ- sequence with nothing to explain it.
+   */
+  canceledBy?: mongoose.Types.ObjectId;
+  canceledAt?: Date;
+  cancellationReason?: string;
   createdAt: Date;
   updatedAt: Date;
 
@@ -103,6 +115,8 @@ export interface IStockAdjustment extends Document {
   totalIncreaseValue: number;
   totalDecreaseValue: number;
   valuationDrift: number;
+  cancellationType: "withdrawn" | "rejected" | null;
+  selfApproved: boolean;
 }
 
 const adjustmentItemSchema = new Schema<IAdjustmentItem>({
@@ -156,6 +170,10 @@ const stockAdjustmentSchema = new Schema<IStockAdjustment>(
     },
     approvedBy: { type: Schema.Types.ObjectId, ref: MODEL_NAMES.USERS },
     approvedAt: { type: Date },
+    submittedAt: { type: Date },
+    canceledBy: { type: Schema.Types.ObjectId, ref: MODEL_NAMES.USERS },
+    canceledAt: { type: Date },
+    cancellationReason: { type: String },
   },
   {
     timestamps: true,
@@ -200,9 +218,42 @@ stockAdjustmentSchema.virtual("valuationDrift").get(function () {
   );
 });
 
-// "Which pending adjustments have a claim on this product's shelf?" - see
-// stockHolds.service.
+/**
+ * WITHDRAWN or REJECTED - derived, because it is only a comparison of two
+ * fields already stored. The raiser changing their mind and an approver
+ * refusing the claim are the same transition and completely different facts,
+ * and the second one is the one a loss review wants to read.
+ */
+stockAdjustmentSchema.virtual("cancellationType").get(function () {
+  if (this.status !== "canceled" || !this.canceledBy) return null;
+  return String(this.canceledBy) === String(this.adjustedBy)
+    ? "withdrawn"
+    : "rejected";
+});
+
+/**
+ * Approved by the same person who raised it.
+ *
+ * This is ALLOWED today: `Role` is `admin | user`, only an admin reaches
+ * either route, and a one-admin garage has nobody else to ask. But an
+ * adjustment is the one document in the system that destroys inventory value
+ * with no counterparty to notice - no supplier, no customer, no cash - so
+ * self-approval is the single weakest control here, and it should at least be
+ * VISIBLE. Reportable (`?selfApproved=true` once a role split exists, or an
+ * aggregation today) rather than silent.
+ */
+stockAdjustmentSchema.virtual("selfApproved").get(function () {
+  return Boolean(
+    this.approvedBy && String(this.approvedBy) === String(this.adjustedBy),
+  );
+});
+
+// "Which OPEN adjustments have a claim on this product's shelf?" - see
+// stockHolds.service. Serves the `$in: ["draft", "pending_approval"]` filter.
 stockAdjustmentSchema.index({ status: 1, "items.product": 1 });
+
+// The list screen: filter by status, newest first.
+stockAdjustmentSchema.index({ status: 1, createdAt: -1 });
 
 stockAdjustmentSchema.pre("validate", async function () {
   // 1. Generate the ADJ- number using the transaction session trick
@@ -236,7 +287,11 @@ stockAdjustmentSchema.pre("validate", async function () {
   let increases = 0;
   let decreases = 0;
 
-  if (this.items && this.items.length > 0) {
+  if (!this.items || this.items.length === 0) {
+    throw new Error("A stock adjustment must have at least one line.");
+  }
+
+  {
     this.items.forEach((item) => {
       if (!item.quantity) {
         throw new Error(
