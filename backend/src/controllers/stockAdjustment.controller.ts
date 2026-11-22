@@ -8,6 +8,7 @@ import StockLogs, { IStockLog } from "../models/stockLogsModel";
 import {
   CancelStockAdjustmentInputs,
   CreateStockAdjustmentInputs,
+  ReverseStockAdjustmentInputs,
   UpdateStockAdjustmentInputs,
 } from "../validators/stockAdjustment.validator";
 import {
@@ -17,7 +18,7 @@ import {
 import { assertQuantityFitsUnit, formatNumberToFixed } from "../utils/helper";
 import { MODEL_NAMES } from "../@types/modelNames";
 import { updateProductsStock, UpdateStock } from "./product.controller";
-import { getStockHolds } from "../services/stockHolds.service";
+import { getStockHolds, StockHolds } from "../services/stockHolds.service";
 import { getAll, getOne } from "../utils/controllerFactory";
 
 /**
@@ -35,6 +36,9 @@ import { getAll, getOne } from "../utils/controllerFactory";
  *    direction, because that is what actually happened - the units moved and
  *    then moved back, and the record should say so. Rewriting the original
  *    would leave the stock logs describing a document that no longer matches.
+ *    That opposite document is `POST /:id/reverse`, which builds it from the
+ *    original rather than leaving the admin to re-key it - see the handler
+ *    for why a hand-built one does not come out to the same number.
  *  - A claim that was made and then killed is the audit trail, not noise:
  *    "40 brake pads reported missing, rejected by X" is precisely what a
  *    stock loss review needs. Deleting it would also leave a hole in the
@@ -66,6 +70,34 @@ export const getStockAdjustmentById = getOne(
 // SHARED: turning requested lines into storable, costed, plausible lines
 // ===========================================================================
 
+/**
+ * ON-HAND IS NOT AVAILABLE. A decrease has to fit in what is left after the
+ * draft returns and other open adjustments that have already claimed units
+ * still sitting in `Product.stock`.
+ *
+ * Shared with the reversal path, which asks the same question of a mirror
+ * line but cannot use `resolveAdjustmentLines` for the rest of it: a reversal
+ * carries the ORIGINAL's costs, and that helper's job is to re-derive them.
+ */
+const assertShelfHasUnits = (
+  product: any,
+  quantity: number,
+  holds: StockHolds,
+) => {
+  if (quantity >= 0) return;
+
+  const held = holds.get(product._id.toString()) || 0;
+  const available = (product.stock || 0) - held;
+  const wanted = Math.abs(quantity);
+
+  if (wanted > available) {
+    throw new AppError(
+      `Cannot report ${wanted} units of ${product.name} as missing. ${product.stock} are in stock${held ? ` and ${held} are already reserved by a draft return or another open adjustment` : ""}, leaving ${available} available.`,
+      400,
+    );
+  }
+};
+
 /** A line as it arrives, from a request body or from the stored document. */
 type IncomingLine = {
   /** Present when an existing subdocument is being kept, so it keeps its id. */
@@ -84,6 +116,31 @@ type IncomingLine = {
    * when there is no WAC for it to contradict.
    */
   priorUnitCost?: number;
+};
+
+/**
+ * A line whose cost the SERVER changed, for the response only.
+ *
+ * Nothing about this is stored. The draft figure had no authority - nobody
+ * signed it and no stock moved on it - so persisting it would give it standing
+ * it never had, and `valuationDrift` would stop having a single baseline. But
+ * the admin who typed 15 into a count sheet last week and submits it today
+ * should not find it silently reading 15.50, so the change is reported where
+ * it happens instead.
+ *
+ * Only UNREQUESTED changes appear here. A cost the client sent in this request
+ * and had honoured is the admin's own edit, not news.
+ */
+export type AdjustmentCostChange = {
+  product: mongoose.Types.ObjectId;
+  productName: string;
+  quantity: number;
+  /** What the stored line said before this request. */
+  from: number;
+  /** The average now in force, which the line has been re-costed to. */
+  to: number;
+  /** How much that moved this line's value, signed. */
+  valueChange: number;
 };
 
 /**
@@ -143,6 +200,7 @@ const resolveAdjustmentLines = async ({
   });
 
   const processedItems = [];
+  const costChanges: AdjustmentCostChange[] = [];
 
   for (const line of lines) {
     const product = productsMap.get(line.product.toString());
@@ -157,18 +215,7 @@ const resolveAdjustmentLines = async ({
     const isIncrease = line.quantity > 0;
 
     // --- can we actually take them off the shelf? ------------------------
-    if (!isIncrease) {
-      const held = holds.get(product._id.toString()) || 0;
-      const available = (product.stock || 0) - held;
-      const wanted = Math.abs(line.quantity);
-
-      if (wanted > available) {
-        throw new AppError(
-          `Cannot report ${wanted} units of ${product.name} as missing. ${product.stock} are in stock${held ? ` and ${held} are already reserved by a draft return or another open adjustment` : ""}, leaving ${available} available.`,
-          400,
-        );
-      }
-    }
+    assertShelfHasUnits(product, line.quantity, holds);
 
     // --- what are the units worth? ---------------------------------------
     //
@@ -210,6 +257,25 @@ const resolveAdjustmentLines = async ({
 
     const cost = formatNumberToFixed(effectiveCost, 4);
 
+    // Did the SERVER move this line's cost? Only worth reporting when the
+    // line already had one (so never on create) and the client did not ask
+    // for the new figure itself.
+    const prior = line.priorUnitCost;
+    if (
+      typeof line.unitCost !== "number" &&
+      typeof prior === "number" &&
+      Math.abs(cost - prior) >= 0.01
+    ) {
+      costChanges.push({
+        product: product._id,
+        productName: product.name,
+        quantity: line.quantity,
+        from: formatNumberToFixed(prior, 4),
+        to: cost,
+        valueChange: formatNumberToFixed(line.quantity * (cost - prior), 2),
+      });
+    }
+
     processedItems.push({
       // Kept so an edit does not hand the client a new line id every time.
       ...(line._id ? { _id: line._id } : {}),
@@ -223,7 +289,19 @@ const resolveAdjustmentLines = async ({
     });
   }
 
-  return processedItems;
+  return { items: processedItems, costChanges };
+};
+
+/** One line for the admin, when the server re-costed something. */
+const describeCostChanges = (changes: AdjustmentCostChange[]) => {
+  if (!changes.length) return "";
+
+  const only = changes.length === 1 ? changes[0] : undefined;
+  const which = only
+    ? `${only.productName} ${only.from} -> ${only.to}`
+    : `${changes.length} lines`;
+
+  return ` The weighted average cost has moved since this was last saved, so ${which} ${changes.length === 1 ? "was" : "were"} re-costed.`;
 };
 
 /** The statuses that may still be edited, submitted or cancelled. */
@@ -258,7 +336,9 @@ export const createStockAdjustment = catchAsync(
       const { reason, items, notes, status }: CreateStockAdjustmentInputs =
         req.body;
 
-      const processedItems = await resolveAdjustmentLines({
+      // No `costChanges` here: nothing was carried forward, so there is no
+      // earlier figure for the server to have moved.
+      const { items: processedItems } = await resolveAdjustmentLines({
         lines: items as IncomingLine[],
         documentReason: reason,
         session,
@@ -342,6 +422,17 @@ export const updateStockAdjustment = catchAsync(
         );
       }
 
+      // A REVERSAL IS NOT EDITABLE. Its lines are the original's mirrored and
+      // its costs are CARRIED from it, which is the one property that makes
+      // the pair sum to zero; an edit runs `resolveAdjustmentLines`, which
+      // re-costs every line at today's average and would quietly destroy it.
+      if (adjustment.reversalOf) {
+        throw new AppError(
+          `Adjustment ${adjustment.adjustmentNumber} is the reversal of another adjustment, so its lines are fixed by the document it undoes and cannot be edited. Cancel it and raise an ordinary adjustment if a different correction is wanted.`,
+          400,
+        );
+      }
+
       const storedById = new Map(
         (adjustment.items as any[]).map((item) => [String(item._id), item]),
       );
@@ -420,12 +511,13 @@ export const updateStockAdjustment = catchAsync(
         );
       }
 
-      const processedItems = await resolveAdjustmentLines({
-        lines: merged,
-        documentReason: reason ?? adjustment.reason,
-        session,
-        excludeAdjustmentId: adjustment._id,
-      });
+      const { items: processedItems, costChanges } =
+        await resolveAdjustmentLines({
+          lines: merged,
+          documentReason: reason ?? adjustment.reason,
+          session,
+          excludeAdjustmentId: adjustment._id,
+        });
 
       if (reason !== undefined) adjustment.reason = reason;
       if (notes !== undefined) adjustment.notes = notes;
@@ -439,15 +531,17 @@ export const updateStockAdjustment = catchAsync(
 
       await adjustment.save({ session });
 
-      return { adjustment, wasPending };
+      return { adjustment, wasPending, costChanges };
     });
 
     return res.status(200).json({
       status: "success",
-      message: result.wasPending
-        ? "Stock adjustment updated. It was sent back to draft because the figures changed, so submit it for approval again."
-        : "Stock adjustment updated",
-      data: { data: result.adjustment },
+      message:
+        (result.wasPending
+          ? "Stock adjustment updated. It was sent back to draft because the figures changed, so submit it for approval again."
+          : "Stock adjustment updated.") +
+        describeCostChanges(result.costChanges),
+      data: { data: result.adjustment, costChanges: result.costChanges },
     });
   },
 );
@@ -487,18 +581,29 @@ export const submitStockAdjustment = catchAsync(
         );
       }
 
-      const processedItems = await resolveAdjustmentLines({
-        lines: (adjustment.items as any[]).map((item) => ({
-          _id: item._id,
-          product: item.product,
-          quantity: item.quantity,
-          reason: item.reason,
-          priorUnitCost: item.unitCost,
-        })),
-        documentReason: adjustment.reason,
-        session,
-        excludeAdjustmentId: adjustment._id,
-      });
+      // Unreachable today - a reversal is created already submitted - but
+      // submitting one would re-cost it, which is exactly what must not
+      // happen to a mirror document. See `updateStockAdjustment`.
+      if (adjustment.reversalOf) {
+        throw new AppError(
+          `Adjustment ${adjustment.adjustmentNumber} is a reversal and its costs are carried from the adjustment it undoes, so it cannot be re-costed.`,
+          400,
+        );
+      }
+
+      const { items: processedItems, costChanges } =
+        await resolveAdjustmentLines({
+          lines: (adjustment.items as any[]).map((item) => ({
+            _id: item._id,
+            product: item.product,
+            quantity: item.quantity,
+            reason: item.reason,
+            priorUnitCost: item.unitCost,
+          })),
+          documentReason: adjustment.reason,
+          session,
+          excludeAdjustmentId: adjustment._id,
+        });
 
       adjustment.items = processedItems as any;
       adjustment.status = "pending_approval";
@@ -506,13 +611,15 @@ export const submitStockAdjustment = catchAsync(
 
       await adjustment.save({ session });
 
-      return adjustment;
+      return { adjustment, costChanges };
     });
 
     return res.status(200).json({
       status: "success",
-      message: "Stock adjustment submitted for approval",
-      data: { data: submitted },
+      message:
+        "Stock adjustment submitted for approval." +
+        describeCostChanges(submitted.costChanges),
+      data: { data: submitted.adjustment, costChanges: submitted.costChanges },
     });
   },
 );
@@ -655,6 +762,7 @@ export const approveStockAdjustment = catchAsync(
       const logs: IStockLog[] = [];
       const stockUpdates: UpdateStock[] = [];
       const estimatedBefore = adjustment.estimatedTotalValue;
+      const isReversal = Boolean(adjustment.reversalOf);
 
       // 2. Loop through items, re-cost them, and move the physical stock
       for (const item of adjustment.items) {
@@ -676,24 +784,60 @@ export const approveStockAdjustment = catchAsync(
         const previousWac = product.weightedAverageCost || 0;
         const newStock = previousStock + changeAmount;
 
-        // RE-COST. Prefer the live average; fall back to the figure the line
-        // was raised with, which for a product with no cost basis IS the
-        // cost the admin supplied at submission.
-        const effectiveCost = formatNumberToFixed(
-          previousWac > 0 ? previousWac : item.unitCostAtRequest || 0,
-          4,
-        );
+        // RE-COST, unless this is a reversal.
+        //
+        // An ordinary adjustment prefers the live average: inventory leaves
+        // at the rate in force when it leaves. A REVERSAL is the opposite
+        // case - the units must come back carrying the value they left with,
+        // or the round trip creates or destroys value out of nothing, which
+        // is the whole reason this endpoint exists instead of a hand-keyed
+        // opposite document. The carried cost is on the line already.
+        const effectiveCost = isReversal
+          ? formatNumberToFixed(item.unitCost || 0, 4)
+          : formatNumberToFixed(
+              previousWac > 0 ? previousWac : item.unitCostAtRequest || 0,
+              4,
+            );
 
         // NOTE: Standard accounting rule -> shrinkage and found stock happen
         // at the CURRENT average, so WAC does not move: value leaves or
         // joins at the rate the pool is already carrying.
         //
-        // The exception is a pool with no cost basis at all. An increase into
-        // a WAC of 0 at a supplied cost ESTABLISHES the average, the same way
-        // a receipt would - there is no average to preserve. Every other case
-        // leaves it alone.
+        // Two cases move it.
+        //
+        //  1. An increase into a pool with NO cost basis at all. At a
+        //     supplied cost it ESTABLISHES the average, the same way a
+        //     receipt would - there is no average to preserve.
+        //
+        //  2. A REVERSAL, in BOTH directions, because the value moves at the
+        //     original's rate rather than the pool's: putting 5 units back at
+        //     20 into a pool averaging 22 has to pull the average down, or the
+        //     stored WAC stops describing the value actually on the shelf.
+        //     This is the same arithmetic `cancelSupplierReturn` uses to
+        //     restore units at `inventoryValueAtShipment`.
         let currentWac = previousWac;
-        if (changeAmount > 0 && previousWac <= 0 && effectiveCost > 0) {
+
+        if (isReversal) {
+          const poolValueBefore = previousStock * previousWac;
+          const poolValueAfter = poolValueBefore + changeAmount * effectiveCost;
+
+          // Taking value out at the original's rate can overdraw a pool that
+          // has since been consumed and re-bought cheaper. Arithmetic cannot
+          // rescue this: the units this adjustment put on the shelf have been
+          // sold, and their COGS is posted at an average that included them.
+          // Refuse rather than write a negative inventory value.
+          if (poolValueAfter < -0.01) {
+            throw new AppError(
+              `Reversing this would leave ${product.name} holding ${formatNumberToFixed(poolValueAfter, 2)} of inventory value. The units the original adjustment put on the shelf have been sold since, at an average that included them, so there is no longer enough value in the pool to take back out. That cost is already in COGS and cannot be recalled by a stock movement - raise an ordinary adjustment for the quantity and correct the cost basis separately.`,
+              400,
+            );
+          }
+
+          currentWac =
+            newStock > 0
+              ? formatNumberToFixed(poolValueAfter / newStock, 4)
+              : previousWac;
+        } else if (changeAmount > 0 && previousWac <= 0 && effectiveCost > 0) {
           currentWac = formatNumberToFixed(
             (previousWac * previousStock + changeAmount * effectiveCost) /
               newStock,
@@ -750,7 +894,31 @@ export const approveStockAdjustment = catchAsync(
         await StockLogs.create(logs, { session, ordered: true });
       }
 
-      // 5. Finalize the Adjustment Document. The hook recomputes the totals
+      // 5. If this undoes another adjustment, stamp the back-link NOW - at
+      //    approval, not at creation, so an abandoned reversal never locks
+      //    the original. The conditional filter is the race protection: two
+      //    reversals approved at once, and only the first finds the field
+      //    unset. `reverseStockAdjustment` checks the same thing up front, but
+      //    that read cannot hold across another request's commit.
+      if (adjustment.reversalOf) {
+        const stamped = await StockAdjustment.findOneAndUpdate(
+          {
+            _id: adjustment.reversalOf,
+            reversedByAdjustment: { $exists: false },
+          },
+          { $set: { reversedByAdjustment: adjustment._id } },
+          { new: true, session },
+        ).select("adjustmentNumber reversedByAdjustment");
+
+        if (!stamped) {
+          throw new AppError(
+            `The adjustment this one reverses has already been reversed by another document. Cancel this one instead.`,
+            400,
+          );
+        }
+      }
+
+      // 6. Finalize the Adjustment Document. The hook recomputes the totals
       //    from the re-stamped line costs.
       adjustment.status = "completed";
       adjustment.approvedBy = user._id;
@@ -772,6 +940,181 @@ export const approveStockAdjustment = catchAsync(
         ? `Stock adjustment approved. Costs moved since it was submitted: committed ${result.approvedValue} instead of ${result.submittedValue}.`
         : "Stock adjustment approved and stock updated",
       data: result,
+    });
+  },
+);
+
+// ===========================================================================
+// REVERSE (undo a completed adjustment)
+// ===========================================================================
+
+/**
+ * Raise the mirror of a completed adjustment.
+ *
+ * WHY THIS IS AN ENDPOINT AND NOT "JUST CREATE THE OPPOSITE ONE BY HAND".
+ *
+ * A hand-keyed opposite document is NOT the same operation, because an
+ * ordinary adjustment costs its lines at the average in force TODAY, and the
+ * average has usually moved since. Write off 5 units at a WAC of 20 (-100),
+ * let a receipt pull the average to 22, then key +5 by hand: the units go
+ * back on at 22 for +110, and 10 of inventory value has been invented. The
+ * two `StockLog` rows sum to +10 on a pair of events that must sum to zero,
+ * and a shrinkage report over the period shows a gain that never happened.
+ * In the other direction it destroys value instead.
+ *
+ * So the mirror CARRIES the original's unit costs rather than re-deriving
+ * them - the same rule as `SupplierReturn.items[].inventoryValueAtShipment`,
+ * where cancelling a shipped return restores the units at the value they left
+ * with. Because that rate is not the pool's rate any more, approving a
+ * reversal also moves WAC, in both directions (see `approveStockAdjustment`).
+ *
+ * FOUR OTHER THINGS ARE DELIBERATE.
+ *
+ *  1. THE CLIENT SENDS ONLY A REASON. Quantities, products and costs all come
+ *     from the original; anything else accepted here would be a way to
+ *     "reverse" something other than what happened.
+ *  2. IT STILL GOES THROUGH APPROVAL. It moves stock, so it is created at
+ *     `pending_approval` and nothing changes until someone approves it. It
+ *     cannot be edited or re-submitted - that would re-cost it.
+ *  3. THE BACK-LINK IS STAMPED AT APPROVAL, not here, so a reversal that is
+ *     raised and then rejected does not lock the original for ever.
+ *  4. THE STOCK LOGS KEEP `reason: "stock-adjustment"` rather than getting a
+ *     reason of their own, precisely so the pair falls in the same bucket and
+ *     nets to zero. The reversal is identifiable through its document, which
+ *     carries `reversalOf`.
+ */
+export const reverseStockAdjustment = catchAsync(
+  async (req: Request, res: Response) => {
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const { id } = req.params;
+      const { reversalReason, notes }: ReverseStockAdjustmentInputs = req.body;
+
+      const original = await StockAdjustment.findById(id).session(session);
+      if (!original) throw new AppError("Adjustment not found", 404);
+
+      // Only a completed one moved anything. An open one is a claim and is
+      // killed by cancelling it; a canceled one never happened.
+      if (original.status !== "completed") {
+        throw new AppError(
+          `Adjustment ${original.adjustmentNumber} never moved any stock, so there is nothing to reverse. ${
+            isOpen(original.status)
+              ? "It has not been approved yet - cancel it instead."
+              : "It was canceled."
+          }`,
+          400,
+        );
+      }
+
+      // A reversal of a reversal would be correct arithmetic and a useless
+      // record: three documents where the first and second already cancel.
+      // The same rule as `reverseFinancialTransaction`.
+      if (original.reversalOf) {
+        throw new AppError(
+          `Adjustment ${original.adjustmentNumber} is itself the reversal of another adjustment and cannot be reversed again. If the stock needs to move once more, raise an ordinary adjustment: it is a new count event, not an undo.`,
+          400,
+        );
+      }
+
+      if (original.reversedByAdjustment) {
+        throw new AppError(
+          `Adjustment ${original.adjustmentNumber} has already been reversed.`,
+          400,
+        );
+      }
+
+      // An approved reversal stamps the field above, so this catches the one
+      // that is raised and still waiting - without it, two could be approved
+      // in turn and the stock would move twice.
+      const openReversal = await StockAdjustment.findOne({
+        reversalOf: original._id,
+        status: { $ne: "canceled" },
+      })
+        .select("adjustmentNumber status")
+        .session(session);
+
+      if (openReversal) {
+        throw new AppError(
+          `Adjustment ${openReversal.adjustmentNumber} already reverses ${original.adjustmentNumber} and is ${openReversal.status}. Cancel it before raising another.`,
+          400,
+        );
+      }
+
+      const productIds = Array.from(
+        new Set(original.items.map((item) => item.product.toString())),
+      );
+
+      const products = await Product.find({
+        _id: { $in: productIds },
+      }).session(session);
+      const productsMap = new Map(products.map((p) => [p._id.toString(), p]));
+
+      const holds = await getStockHolds(productIds, session);
+
+      const mirrorItems = original.items.map((item) => {
+        const product = productsMap.get(item.product.toString());
+        if (!product) {
+          throw new AppError(
+            `${item.product} is no longer in the product catalog, so the movement it carried cannot be reversed.`,
+            404,
+          );
+        }
+
+        const quantity = -item.quantity;
+
+        // `assertQuantityFitsUnit` is deliberately NOT called: the magnitude
+        // is unchanged from a movement that already happened, and a product
+        // whose unitOfMeasurement was tightened since must not become
+        // impossible to unwind.
+        assertShelfHasUnits(product, quantity, holds);
+
+        // CARRIED, not re-derived. See the header.
+        const cost = formatNumberToFixed(item.unitCost || 0, 4);
+
+        return {
+          product: product._id,
+          quantity,
+          // The original's reason, so the pair lands in the same bucket of
+          // any report that groups by it and cancels out there too.
+          reason: item.reason,
+          unitCost: cost,
+          // No drift is possible on a reversal - the cost is fixed by the
+          // document being undone - so these two are equal by construction
+          // and `valuationDrift` reads 0.
+          unitCostAtRequest: cost,
+          totalValue: formatNumberToFixed(quantity * cost, 2),
+        };
+      });
+
+      const reversal = new StockAdjustment({
+        reason: original.reason,
+        status: "pending_approval",
+        items: mirrorItems,
+        notes,
+        reversalOf: original._id,
+        reversalReason,
+        adjustedBy: user._id,
+        submittedAt: new Date(),
+      });
+
+      await reversal.save({ session });
+
+      return { reversal, original };
+    });
+
+    return res.status(201).json({
+      status: "success",
+      message: `Reversal ${result.reversal.adjustmentNumber} raised against ${result.original.adjustmentNumber} and pending approval. Nothing has moved yet.`,
+      data: {
+        data: result.reversal,
+        reverses: {
+          _id: result.original._id,
+          adjustmentNumber: result.original.adjustmentNumber,
+          totalAdjustmentValue: result.original.totalAdjustmentValue,
+        },
+      },
     });
   },
 );

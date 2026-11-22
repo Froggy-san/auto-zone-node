@@ -136,6 +136,23 @@ export const cancelStockAdjustmentSchema = z.object({
   }),
 });
 
+/**
+ * Reversing takes a reason and NOTHING ELSE - no lines, no costs, no
+ * quantities. The whole point is that the server mirrors the original exactly:
+ * anything the client could send here would be a chance to reverse something
+ * other than what happened.
+ */
+export const reverseStockAdjustmentSchema = z.object({
+  params: z.object({ id: objectIdSchema }),
+  body: z.object({
+    reversalReason: z
+      .string()
+      .trim()
+      .min(3, "Say why this adjustment is being reversed."),
+    notes: z.string().optional(),
+  }),
+});
+
 export type CreateStockAdjustmentInputs = z.infer<
   typeof createStockAdjustmentSchema
 >["body"];
@@ -146,4 +163,8 @@ export type UpdateStockAdjustmentInputs = z.infer<
 
 export type CancelStockAdjustmentInputs = z.infer<
   typeof cancelStockAdjustmentSchema
+>["body"];
+
+export type ReverseStockAdjustmentInputs = z.infer<
+  typeof reverseStockAdjustmentSchema
 >["body"];

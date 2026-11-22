@@ -108,6 +108,21 @@ export interface IStockAdjustment extends Document {
   canceledBy?: mongoose.Types.ObjectId;
   canceledAt?: Date;
   cancellationReason?: string;
+  /**
+   * REVERSAL, BOTH WAYS. `reversalOf` sits on the mirror document and names
+   * the completed adjustment it undoes; `reversedByAdjustment` is stamped back
+   * onto that original when the mirror is APPROVED, which is what stops it
+   * being reversed twice. Stamped at approval and not at creation, so an
+   * abandoned reversal cannot lock the original for ever.
+   *
+   * Same shape as `FinancialTransaction.reversalOf` / `reversedByTransaction`,
+   * for the same reason: without the pair, two opposite documents are just two
+   * unrelated-looking count events, and nothing says one undid the other.
+   */
+  reversalOf?: mongoose.Types.ObjectId;
+  reversedByAdjustment?: mongoose.Types.ObjectId;
+  /** Why the original was wrong. Required on the reverse endpoint. */
+  reversalReason?: string;
   createdAt: Date;
   updatedAt: Date;
 
@@ -117,6 +132,7 @@ export interface IStockAdjustment extends Document {
   valuationDrift: number;
   cancellationType: "withdrawn" | "rejected" | null;
   selfApproved: boolean;
+  isReversal: boolean;
 }
 
 const adjustmentItemSchema = new Schema<IAdjustmentItem>({
@@ -174,6 +190,15 @@ const stockAdjustmentSchema = new Schema<IStockAdjustment>(
     canceledBy: { type: Schema.Types.ObjectId, ref: MODEL_NAMES.USERS },
     canceledAt: { type: Date },
     cancellationReason: { type: String },
+    reversalOf: {
+      type: Schema.Types.ObjectId,
+      ref: MODEL_NAMES.STOCK_ADJUSTMENT,
+    },
+    reversedByAdjustment: {
+      type: Schema.Types.ObjectId,
+      ref: MODEL_NAMES.STOCK_ADJUSTMENT,
+    },
+    reversalReason: { type: String },
   },
   {
     timestamps: true,
@@ -247,6 +272,21 @@ stockAdjustmentSchema.virtual("selfApproved").get(function () {
     this.approvedBy && String(this.approvedBy) === String(this.adjustedBy),
   );
 });
+
+/**
+ * A mirror document rather than a count in its own right. Its lines are the
+ * original's with the signs flipped and ITS COSTS ARE CARRIED, not re-derived
+ * from today's average, so the pair sums to exactly zero in a shrinkage
+ * report. That is why it cannot be edited: re-costing the lines would break
+ * the one property it exists to have.
+ */
+stockAdjustmentSchema.virtual("isReversal").get(function () {
+  return Boolean(this.reversalOf);
+});
+
+// "Has this adjustment already been reversed, or is a reversal open against
+// it?" - asked once per reverse request, and by the detail screen.
+stockAdjustmentSchema.index({ reversalOf: 1 });
 
 // "Which OPEN adjustments have a claim on this product's shelf?" - see
 // stockHolds.service. Serves the `$in: ["draft", "pending_approval"]` filter.

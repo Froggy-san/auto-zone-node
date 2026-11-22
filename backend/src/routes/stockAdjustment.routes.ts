@@ -8,12 +8,14 @@ import {
   createStockAdjustment,
   getAllStockAdjustments,
   getStockAdjustmentById,
+  reverseStockAdjustment,
   submitStockAdjustment,
   updateStockAdjustment,
 } from "../controllers/stockAdjustment.controller";
 import {
   cancelStockAdjustmentSchema,
   createStockAdjustmentSchema,
+  reverseStockAdjustmentSchema,
   updateStockAdjustmentSchema,
 } from "../validators/stockAdjustment.validator";
 
@@ -38,6 +40,14 @@ router
 router
   .route("/:id/submit")
   .patch(validate(paramIdSchema), submitStockAdjustment);
+
+// POST, not PATCH: this CREATES a second document - the mirror of a completed
+// adjustment - rather than changing the one named in the path. It is the only
+// way back from `completed`, and it still needs approving before anything
+// moves. A manager role belongs on this route too.
+router
+  .route("/:id/reverse")
+  .post(validate(reverseStockAdjustmentSchema), reverseStockAdjustment);
 
 // No DELETE: a write-off claim that was raised and then killed is the audit
 // trail, and the ADJ- number should not go missing from the sequence. Cancel
