@@ -107,14 +107,141 @@ export interface IFinancialTransaction extends Document {
   reversalOf?: mongoose.Types.ObjectId;
   reversedByTransaction?: mongoose.Types.ObjectId;
 
+  // ---> SETTLEMENT DETAIL <---
+  // See the SETTLEMENT DETAIL block above the schema for why these exist.
+  /**
+   * The counterparty's own identifier for this movement: the bank's
+   * transaction reference, the cheque number, the transfer confirmation code.
+   * HUMAN-ENTERED and deliberately NOT unique - two banks can issue the same
+   * cheque number, and the same reference can legitimately appear on a payment
+   * and on its later correction. Required for `cheque`, because a cheque
+   * without its number cannot be traced, stopped, or matched when it clears.
+   */
+  externalReference?: string;
+  /**
+   * The payment processor's id for the charge (Stripe `pi_...` / `ch_...`, a
+   * card terminal's transaction id). MACHINE-GENERATED, globally unique, and
+   * never typed by hand - which is what makes it safe to enforce uniqueness
+   * on, and that uniqueness is the IDEMPOTENCY KEY: a webhook can deliver the
+   * same `charge.succeeded` twice, and the second insert must fail rather than
+   * record the payment again. Never copy it onto a reversal mirror row - the
+   * mirror is a different movement and would collide with the original.
+   */
+  processorTransactionId?: string;
+  /**
+   * THE FEE WE BORE TO MOVE THIS MONEY, whoever charged it - a card or Stripe
+   * percentage, a wire charge, a cheque handling fee. Not named for the
+   * processor on purpose: a bank transfer fee is the same fact and has the
+   * same consequence, which is that `amount` and what the bank shows DISAGREE.
+   *
+   * ONLY WHAT WE PAID. If the counterparty bore the fee it is not recorded
+   * here at all - it was never our money and never touched our account.
+   *
+   * `amount` always stays the figure that SETTLES the document. The fee never
+   * reduces it, because the supplier was paid in full and the customer's
+   * ticket is cleared in full; the fee is a separate cost of having moved the
+   * money. It is captured here, not as its own `expense` row, for the reason
+   * in the SETTLEMENT DETAIL block: a bank charge settles no document with
+   * anybody, and this table is a settlement log. Summing it over a period is
+   * the bank-charges figure.
+   */
+  settlementFee: number;
+  /**
+   * What the bank statement will show for this row.
+   *
+   * THE FEE'S SIGN FOLLOWS THE DIRECTION OF THE MONEY, not the payment
+   * method. Money coming IN arrives short of what was settled
+   * (`amount - fee`): a customer pays 1,000 by card and 971 lands. Money
+   * going OUT leaves heavier than what was settled (`amount + fee`): the
+   * supplier is paid 1,000 by wire and 1,005 leaves the account, because the
+   * bank takes its charge from us on top rather than out of what they get.
+   * Subtracting in both directions - which is what this did at first - makes
+   * an outbound fee look like a discount and puts the bank 2x the fee out.
+   *
+   * STORED, NOT A VIRTUAL, AND THAT IS ONLY SAFE BECAUSE THE LEDGER IS
+   * APPEND-ONLY. A derived value goes stale when its inputs change underneath
+   * it, which is exactly why `unallocatedShipping` must never be committed and
+   * why `Supplier.availableStoreCredit` needs a reconcile endpoint. Here the
+   * inputs CANNOT change: rows are never edited or deleted, and a mistake is
+   * cancelled by a mirror row. So there is no drift to defend against, and
+   * storing it buys three things a virtual cannot give:
+   *
+   *  - it is FILTERABLE and SORTABLE through the ordinary query contract
+   *    (`?netCashAmount[gte]=1000`), because `find` queries database fields;
+   *  - it can be INDEXED, which a reconciliation screen matching statement
+   *    lines by amount actually needs;
+   *  - it sums with a plain `$group` instead of repeating the direction
+   *    `$cond` in every pipeline that ever touches cash.
+   *
+   * WRITTEN ONLY BY THE pre("validate") HOOK, never accepted from the client:
+   * it is a restatement of fields the row already holds, so a value sent in
+   * could only ever contradict them. The hook also means the figure cannot go
+   * missing on the two `insertMany` paths, since Mongoose validates every
+   * document it inserts.
+   *
+   * Normally positive. It goes NEGATIVE in one real case - an inbound
+   * settlement whose fee exceeds it, a 1.00 payment against a 2.50 flat
+   * charge - and that is a true statement about the bank: the account went
+   * down on a payment received. There is deliberately no `min: 0` lying about
+   * it.
+   */
+  netCashAmount: number;
+
   description: string;
-  transactionDate: Date; // I can't think of a use case for this property, the createdAt timestamp is enough to know when the transaction was recorded. But it's here in case we need it for some reason.
+  /**
+   * The VALUE DATE - when the money moved as far as the counterparty is
+   * concerned, which is not when the row was typed. A cheque written on the
+   * 1st, entered on the 5th and cleared by the bank on the 8th has three
+   * different dates; `createdAt` is the third of those and bank
+   * reconciliation matches on this one. Defaults to now, so an entry made the
+   * same day needs no thought. (Not settable through the API yet - the pay
+   * endpoints do not accept it.)
+   */
+  transactionDate: Date;
   notes: string;
   recordedBy: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
 
+/**
+ * SETTLEMENT DETAIL - WHY A ROW NEEDS MORE THAN AN AMOUNT AND A METHOD
+ * -------------------------------------------------------------------
+ * A ledger row RECORDS a movement that happened elsewhere; it never performs
+ * one. Nothing here moves money - the cash was handed over, the transfer was
+ * made in the bank's own app, the card was swiped on a terminal. So the test
+ * of whether a row is good enough is not "does it add up" but "can someone
+ * sitting with the bank statement find the line this row describes?"
+ *
+ * `amount` + `paymentMethod` + `recordedBy` cannot answer that. Fourteen rows
+ * reading "bank_transfer 1,000" against fourteen statement lines reading
+ * "1,000" match in 14! ways, none of them checkable. What makes a pair
+ * matchable is the counterparty's own identifier for the movement, which is
+ * why `externalReference` / `processorTransactionId` exist - and they differ
+ * in exactly one respect that matters: one is typed by a person and may
+ * repeat, the other is issued by a machine and must not.
+ *
+ * Two things are DELIBERATELY not modelled yet:
+ *
+ *  - CLEARING. A cheque is recorded when it is written and is not money until
+ *    it clears, and it can bounce. `CASH_PAYMENT_METHODS` is what a cash
+ *    report sums, so an uncleared cheque overstates cash on hand from the
+ *    moment it is typed - the same error as booking a receivable before the
+ *    counterparty accepts it (see `pendingSupplierRefunds`). Fixing it needs a
+ *    clearing status, an endpoint to mark it cleared or bounced, and an
+ *    "outstanding cheques" report; design that when the garage actually takes
+ *    cheques.
+ *  - THE FEE AS A COST. `settlementFee` is captured so the net is derivable,
+ *    but it is not yet booked as an expense of its own, because that is a P&L
+ *    journal entry and this table is a settlement log, not a general ledger.
+ *    Summing the column over a period is the bank-charges figure meanwhile.
+ *  - PASSING THE FEE ON. A surcharge the CUSTOMER pays is not a fee field at
+ *    all - it is money they owe, so it belongs on the service ticket as a
+ *    `serviceFee` line, which raises `grandTotal` and is then settled like any
+ *    other part of it. Putting a surcharge in `settlementFee` would settle the
+ *    ticket for less than the customer actually handed over and leave the
+ *    difference nowhere. See the note on that field.
+ */
 const financialTransactionSchema = new Schema<IFinancialTransaction>(
   {
     transactionType: {
@@ -170,6 +297,58 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
       ref: MODEL_NAMES.FINANCIAL_TRANSACTION,
     },
 
+    // ---> SETTLEMENT DETAIL <---
+    externalReference: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      // The cheque number is the cheque's identity: a row saying "cheque,
+      // 4,200" matches nothing on a statement and cannot be chased if it
+      // bounces. Bank transfers are deliberately NOT required - in practice
+      // the reference is often read off the statement days later - but the
+      // field is there to take it, and tightening this to include
+      // "bank_transfer" is a one-line change if the garage wants the
+      // discipline.
+      required: function (this: IFinancialTransaction) {
+        return this.paymentMethod === "cheque";
+      },
+    },
+    processorTransactionId: { type: String, trim: true },
+    settlementFee: {
+      type: Number,
+      default: 0,
+      min: 0,
+      /**
+       * Allowed on ANY method where cash actually moves, because any of them
+       * can cost something: a card percentage, a wire charge, a cheque
+       * handling fee, even a cash deposit fee at the branch. Restricting it to
+       * cards and Stripe was wrong - a bank transfer fee is the commonest one
+       * in practice and had nowhere to go.
+       *
+       * Refused on `supplier_credit` and `write_off`, and that is not a
+       * technicality: no bank is involved, so there is no account for a charge
+       * to come out of. A fee there would mean the row's own arithmetic had
+       * invented cash.
+       */
+      validate: {
+        validator: function (this: any, fee: number) {
+          if (!fee) return true;
+          return isCashPaymentMethod(this.paymentMethod);
+        },
+        message:
+          "A settlement fee needs a payment method where money actually moves; `{VALUE}` was recorded against store credit or a write-off, where no bank account is involved.",
+      },
+    },
+    /**
+     * Derived from `amount`, `settlementFee` and the direction of
+     * `transactionType`, and written by the pre("validate") hook below -
+     * see IFinancialTransaction.netCashAmount for why it is stored at all
+     * rather than computed on read. `required`, so a row can never reach the
+     * database without it; no `min`, because an inbound fee larger than the
+     * settlement really does take the account down.
+     */
+    netCashAmount: { type: Number, required: true },
+
     description: { type: String },
     notes: { type: String, trim: true }, // Was declared on the interface but missing here, so strict mode dropped it
     transactionDate: { type: Date, default: Date.now },
@@ -179,8 +358,57 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
       required: true,
     },
   },
-  { timestamps: true },
+  {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true },
+  },
 );
+
+/**
+ * Which `transactionType`s bring money IN. A fee comes OUT of an inbound
+ * settlement and is added ON TOP of an outbound one - see
+ * IFinancialTransaction.netCashAmount for why that asymmetry is real and not a
+ * sign convention.
+ */
+export const INBOUND_TRANSACTION_TYPES: readonly TransactionType[] = [
+  "income",
+  "refund_in",
+];
+
+/**
+ * THE ONE PLACE THE FORMULA LIVES. `amount` settles the document; this is what
+ * the bank shows. A 1,000 service paid by card with a 29 fee settles the ticket
+ * for 1,000 and deposits 971. A 1,000 supplier invoice paid by wire with a 5
+ * charge settles the invoice for 1,000 and takes 1,005 out. Both numbers are
+ * true in both cases, and a reconciliation needs the second.
+ *
+ * Exported so the hook, the backfill script and any report that recomputes it
+ * cannot drift apart - three copies of a sign convention is how an outbound fee
+ * ends up subtracted again somewhere.
+ */
+export const computeNetCashAmount = (row: {
+  amount?: number;
+  settlementFee?: number;
+  transactionType: TransactionType;
+}) => {
+  const amount = row.amount || 0;
+  const fee = row.settlementFee || 0;
+  const inbound = INBOUND_TRANSACTION_TYPES.includes(row.transactionType);
+  return Number((inbound ? amount - fee : amount + fee).toFixed(2));
+};
+
+/**
+ * Stamp the net unconditionally, overwriting anything the request supplied.
+ * It is a restatement of fields the row already carries, so a client value
+ * could only contradict them - and because the ledger is append-only, stamping
+ * it once at insert is the whole lifecycle. On `validate` rather than `save`
+ * so it also covers the two `insertMany` paths in the controller, which
+ * validate each document but run no save middleware.
+ */
+financialTransactionSchema.pre("validate", function () {
+  this.netCashAmount = computeNetCashAmount(this);
+});
 
 // Serves reopenShortClosedItem and reverseFinancialTransaction: the live
 // (unreversed) rows that drew on one credit document. Without it this is a
@@ -193,6 +421,30 @@ financialTransactionSchema.index({
 // Serves "what settled this document?" - the ledger view of one invoice,
 // return or note.
 financialTransactionSchema.index({ referenceType: 1, referenceId: 1 });
+
+/**
+ * IDEMPOTENCY. Sparse, so the overwhelming majority of rows (cash, credit,
+ * write-offs) carry no processor id and never collide; unique, so a webhook
+ * replay or a double-submitted card charge fails the insert instead of
+ * recording the same money twice. This is the one index here that is a
+ * CORRECTNESS guarantee rather than a performance one.
+ */
+financialTransactionSchema.index(
+  { processorTransactionId: 1 },
+  { unique: true, sparse: true },
+);
+
+// Reconciliation lookup: "which row is this line on the bank statement?"
+// NOT unique - see IFinancialTransaction.externalReference.
+financialTransactionSchema.index({ externalReference: 1 }, { sparse: true });
+
+// Serves every period figure: cash moved between two dates, the bank-charges
+// total, and the per-method breakdown. `transactionDate` leads because it is
+// the VALUE date and therefore the range every report is cut on; a report that
+// cut on `createdAt` instead would put a cheque in the month it was typed.
+// This is half of what storing `netCashAmount` bought - the sums become a
+// plain `$group` over an indexed range instead of a scan with a `$cond`.
+financialTransactionSchema.index({ transactionDate: 1, paymentMethod: 1 });
 
 export const FinancialTransaction = mongoose.model<IFinancialTransaction>(
   MODEL_NAMES.FINANCIAL_TRANSACTION,

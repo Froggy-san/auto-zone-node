@@ -83,8 +83,14 @@ export const getFinancialTransaction = getOne(FinancialTransaction);
 export const receiveSupplierRefund = catchAsync(
   async (req: Request, res: Response) => {
     const { id } = req.params; // The SupplierReturn ID
-    const { amount, refundMethod, notes }: ReceiveSupplierRefundInput =
-      req.body;
+    const {
+      amount,
+      refundMethod,
+      notes,
+      externalReference,
+      processorTransactionId,
+      settlementFee,
+    }: ReceiveSupplierRefundInput = req.body;
     const user = req.user;
     if (!user) throw new AppError("Unauthorized", 401);
 
@@ -141,6 +147,9 @@ export const receiveSupplierRefund = catchAsync(
             description: `Refund received for Return ${supplierReturn.returnNumber}.`,
             notes,
             recordedBy: user._id,
+            externalReference,
+            processorTransactionId,
+            settlementFee,
           },
         ],
         { session },
@@ -261,6 +270,10 @@ export const paySupplierInvoice = catchAsync(
         recordedBy: user._id,
       };
 
+      // Settlement detail is PER LINE, not per request: one invoice can be
+      // settled part by cheque and part by transfer, and each half has its own
+      // reference on the statement. The credit rows below take none - store
+      // credit never appears on a bank statement.
       const cashRows = lines
         .filter((p) => p.paymentMethod !== "supplier_credit")
         .map((p) => ({
@@ -269,6 +282,9 @@ export const paySupplierInvoice = catchAsync(
           paymentMethod: p.paymentMethod,
           description: `Payment applied to invoice ${invoice.invoiceNumber}.`,
           notes: p.notes,
+          externalReference: p.externalReference,
+          processorTransactionId: p.processorTransactionId,
+          settlementFee: p.settlementFee,
         }));
 
       const creditNotes =
@@ -324,7 +340,14 @@ export const paySupplierInvoice = catchAsync(
 export const addServicePayment = catchAsync(
   async (req: Request, res: Response) => {
     const { id } = req.params; // The Service ID
-    const { amount, paymentMethod, notes } = req.body;
+    const {
+      amount,
+      paymentMethod,
+      notes,
+      externalReference,
+      processorTransactionId,
+      settlementFee,
+    } = req.body;
     const user = req.user;
 
     if (!user) throw new AppError("Unauthorized", 401);
@@ -372,6 +395,9 @@ export const addServicePayment = catchAsync(
             description: `Payment received for Service Ticket`,
             notes,
             recordedBy: user._id,
+            externalReference,
+            processorTransactionId,
+            settlementFee,
           },
         ],
         { session },
@@ -409,7 +435,14 @@ export const addServicePayment = catchAsync(
 export const issueServiceRefund = catchAsync(
   async (req: Request, res: Response) => {
     const { id } = req.params; // Service ID
-    const { amount, paymentMethod, notes } = req.body;
+    const {
+      amount,
+      paymentMethod,
+      notes,
+      externalReference,
+      processorTransactionId,
+      settlementFee,
+    } = req.body;
     const user = req.user;
 
     if (!user) throw new AppError("Unauthorized", 401);
@@ -450,6 +483,9 @@ export const issueServiceRefund = catchAsync(
             description: `Partial/Full refund issued for Service Ticket`,
             notes,
             recordedBy: user._id,
+            externalReference,
+            processorTransactionId,
+            settlementFee,
           },
         ],
         { session },
@@ -508,8 +544,14 @@ export const issueServiceRefund = catchAsync(
 export const receiveCreditNoteRefund = catchAsync(
   async (req: Request, res: Response) => {
     const { noteId } = req.params;
-    const { amount, refundMethod, notes }: ReceiveCreditNoteRefundInput =
-      req.body;
+    const {
+      amount,
+      refundMethod,
+      notes,
+      externalReference,
+      processorTransactionId,
+      settlementFee,
+    }: ReceiveCreditNoteRefundInput = req.body;
     const user = req.user;
     if (!user) throw new AppError("Unauthorized", 401);
 
@@ -563,6 +605,9 @@ export const receiveCreditNoteRefund = catchAsync(
             description: `Cash refund received against credit note ${note.noteNumber}.`,
             notes,
             recordedBy: user._id,
+            externalReference,
+            processorTransactionId,
+            settlementFee,
           },
         ],
         { session },
@@ -709,7 +754,14 @@ export const updateCreditNoteRefundMethod = catchAsync(
  */
 export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
   const { noteId } = req.params;
-  const { amount, paymentMethod, notes }: PayDebitNoteInput = req.body;
+  const {
+    amount,
+    paymentMethod,
+    notes,
+    externalReference,
+    processorTransactionId,
+    settlementFee,
+  }: PayDebitNoteInput = req.body;
   const user = req.user;
   if (!user) throw new AppError("Unauthorized", 401);
 
@@ -778,6 +830,11 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
               paymentMethod,
               description: `Payment applied to debit note ${note.noteNumber}.`,
               notes,
+              // Only the cash branch takes these: the credit rows above
+              // settle the note without touching a bank account.
+              externalReference,
+              processorTransactionId,
+              settlementFee,
             },
           ];
 
@@ -1175,6 +1232,20 @@ export const reverseFinancialTransaction = catchAsync(
             appliedCreditDocumentType: original.appliedCreditDocumentType,
             appliedCreditDocumentId: original.appliedCreditDocumentId,
             reversalOf: original._id,
+            /**
+             * The mirror carries the original's `externalReference` and NOT
+             * its `processorTransactionId`, which looks inconsistent and is
+             * not. The reference names the INSTRUMENT being undone - the
+             * cheque that bounced, the transfer being sent back - and is the
+             * only identifier the reversal has, which is also why copying it
+             * is what lets a cheque reversal satisfy the model's reference
+             * requirement. The processor id is a UNIQUE key standing for one
+             * specific charge at the processor: copying it would collide with
+             * the original on the idempotency index, and would claim the
+             * processor had charged twice. A genuine refund at the processor
+             * is its own charge with its own id, recorded as its own row.
+             */
+            externalReference: original.externalReference,
             description: `Reversal of ${original.transactionType} ${amount} recorded on ${original.transactionDate.toISOString().slice(0, 10)}.`,
             notes,
             recordedBy: user._id,

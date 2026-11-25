@@ -18,12 +18,49 @@ const moneyAmount = z.coerce
   .number()
   .positive({ message: "The amount must be greater than 0" });
 
+/**
+ * SETTLEMENT DETAIL, shared by every endpoint that records money moving.
+ *
+ * All optional here, on purpose: whether a reference is REQUIRED depends on
+ * the payment method, and the method is chosen per payment line (an invoice
+ * can be settled part by cheque and part by store credit in one request), so
+ * the rule lives on the model where it can see the method it belongs to. Zod
+ * checks the shape; the schema checks the pairing. Same division as
+ * `assertQuantityFitsUnit`, which needs the product document to decide.
+ */
+const settlementDetailFields = {
+  /**
+   * The bank's reference, the cheque number, the transfer confirmation code -
+   * whatever the statement will show. REQUIRED BY THE MODEL for `cheque`.
+   */
+  externalReference: z.string().trim().max(120).optional(),
+  /**
+   * The processor's own id for the charge. Normally filled in by a card or
+   * Stripe integration rather than typed; accepted here so a payment taken on
+   * a terminal can be keyed in with the slip's transaction id.
+   */
+  processorTransactionId: z.string().trim().max(120).optional(),
+  /**
+   * The fee WE bore to move this money - a card percentage, a wire charge, a
+   * cheque handling fee. Never the counterparty's own bank charges, which were
+   * never our money.
+   *
+   * `amount` stays the figure that SETTLES the document either way; this only
+   * records that the bank moved by something else. Which direction it moves in
+   * depends on whether the money came in or went out - see the
+   * `netCashAmount` virtual. The model refuses it on store credit and
+   * write-offs, where no bank account is involved.
+   */
+  settlementFee: z.coerce.number().min(0).optional(),
+};
+
 export const supplierPaymentSchema = z.object({
   amount: moneyAmount,
   // "supplier_credit" draws FIFO from the supplier's credit documents; the
   // server decides which ones, so the client never sends a document id.
   paymentMethod: z.enum(SUPPLIER_INVOICE_PAYMENT_METHODS),
   notes: z.string().trim().optional(),
+  ...settlementDetailFields,
 });
 
 export const receiveSupplierRefundSchema = z.object({
@@ -36,6 +73,7 @@ export const receiveSupplierRefundSchema = z.object({
     // own refundMethod. Cash-like only; store credit is never "received".
     refundMethod: z.enum(CASH_REFUND_METHODS).optional(),
     notes: z.string().trim().optional(),
+    ...settlementDetailFields,
   }),
 });
 
@@ -50,6 +88,7 @@ export const receiveCreditNoteRefundSchema = z.object({
     // says was agreed. Cash-like only, since store credit is spent, not paid.
     refundMethod: z.enum(CASH_REFUND_METHODS).optional(),
     notes: z.string().trim().optional(),
+    ...settlementDetailFields,
   }),
 });
 
@@ -63,6 +102,7 @@ export const servicePaymentSchema = z.object({
     amount: moneyAmount,
     paymentMethod: z.enum(CASH_PAYMENT_METHODS),
     notes: z.string().trim().optional(),
+    ...settlementDetailFields,
   }),
 });
 
@@ -76,6 +116,7 @@ export const payDebitNoteSchema = z.object({
     amount: moneyAmount,
     paymentMethod: z.enum(SUPPLIER_INVOICE_PAYMENT_METHODS),
     notes: z.string().trim().optional(),
+    ...settlementDetailFields,
   }),
 });
 
