@@ -90,6 +90,7 @@ export const receiveSupplierRefund = catchAsync(
       externalReference,
       processorTransactionId,
       settlementFee,
+      transactionDate,
     }: ReceiveSupplierRefundInput = req.body;
     const user = req.user;
     if (!user) throw new AppError("Unauthorized", 401);
@@ -150,6 +151,7 @@ export const receiveSupplierRefund = catchAsync(
             externalReference,
             processorTransactionId,
             settlementFee,
+            transactionDate,
           },
         ],
         { session },
@@ -285,6 +287,7 @@ export const paySupplierInvoice = catchAsync(
           externalReference: p.externalReference,
           processorTransactionId: p.processorTransactionId,
           settlementFee: p.settlementFee,
+          transactionDate: p.transactionDate,
         }));
 
       const creditNotes =
@@ -347,6 +350,7 @@ export const addServicePayment = catchAsync(
       externalReference,
       processorTransactionId,
       settlementFee,
+      transactionDate,
     } = req.body;
     const user = req.user;
 
@@ -398,6 +402,7 @@ export const addServicePayment = catchAsync(
             externalReference,
             processorTransactionId,
             settlementFee,
+            transactionDate,
           },
         ],
         { session },
@@ -442,6 +447,7 @@ export const issueServiceRefund = catchAsync(
       externalReference,
       processorTransactionId,
       settlementFee,
+      transactionDate,
     } = req.body;
     const user = req.user;
 
@@ -486,6 +492,7 @@ export const issueServiceRefund = catchAsync(
             externalReference,
             processorTransactionId,
             settlementFee,
+            transactionDate,
           },
         ],
         { session },
@@ -551,6 +558,7 @@ export const receiveCreditNoteRefund = catchAsync(
       externalReference,
       processorTransactionId,
       settlementFee,
+      transactionDate,
     }: ReceiveCreditNoteRefundInput = req.body;
     const user = req.user;
     if (!user) throw new AppError("Unauthorized", 401);
@@ -608,6 +616,7 @@ export const receiveCreditNoteRefund = catchAsync(
             externalReference,
             processorTransactionId,
             settlementFee,
+            transactionDate,
           },
         ],
         { session },
@@ -761,6 +770,7 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
     externalReference,
     processorTransactionId,
     settlementFee,
+    transactionDate,
   }: PayDebitNoteInput = req.body;
   const user = req.user;
   if (!user) throw new AppError("Unauthorized", 401);
@@ -835,6 +845,7 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
               externalReference,
               processorTransactionId,
               settlementFee,
+              transactionDate,
             },
           ];
 
@@ -879,7 +890,7 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
 export const writeOffSupplierInvoiceBalance = catchAsync(
   async (req: Request, res: Response) => {
     const { invoiceId } = req.params;
-    const { notes }: WriteOffSupplierInvoiceInput = req.body;
+    const { notes, transactionDate }: WriteOffSupplierInvoiceInput = req.body;
     const user = req.user;
     if (!user) throw new AppError("Unauthorized", 401);
 
@@ -922,6 +933,10 @@ export const writeOffSupplierInvoiceBalance = catchAsync(
             description: `Small balance write-off closing invoice ${invoice.invoiceNumber}.`,
             notes,
             recordedBy: user._id,
+            // No reference and no fee - nothing moved, no bank involved - but
+            // the decision still falls in a period, and closing a month often
+            // means dating it inside the one being closed.
+            transactionDate,
           },
         ],
         { session },
@@ -987,7 +1002,8 @@ const MIRROR_TRANSACTION_TYPE: Record<TransactionType, TransactionType> = {
 export const reverseFinancialTransaction = catchAsync(
   async (req: Request, res: Response) => {
     const { transactionId } = req.params;
-    const { notes }: ReverseFinancialTransactionInput = req.body;
+    const { notes, transactionDate }: ReverseFinancialTransactionInput =
+      req.body;
     const user = req.user;
     if (!user) throw new AppError("Unauthorized", 401);
 
@@ -1249,6 +1265,16 @@ export const reverseFinancialTransaction = catchAsync(
             description: `Reversal of ${original.transactionType} ${amount} recorded on ${original.transactionDate.toISOString().slice(0, 10)}.`,
             notes,
             recordedBy: user._id,
+            /**
+             * The REVERSAL'S OWN value date, deliberately not the original's.
+             * A cheque written on the 1st that the bank returns on the 12th
+             * un-pays the invoice on the 12th - the money was gone for eleven
+             * days and came back on a day of its own. Copying the original's
+             * date would file both halves in the same period and make a
+             * cross-month reversal invisible in both. Defaults to now, which
+             * is right for the ordinary case of correcting a mistake today.
+             */
+            transactionDate,
           },
         ],
         { session },

@@ -45,6 +45,44 @@ const optionalReference = z.preprocess(
   z.string().trim().max(120).optional(),
 );
 
+/**
+ * THE VALUE DATE: when the money moved as far as the counterparty is
+ * concerned, which is not when the row was typed. A transfer made on the 30th
+ * and entered on the 2nd belongs to the month it happened, or every period
+ * figure and the bank disagree. Same idea as `Service.serviceDate`, which is
+ * already commented "the business date (can be backdated)".
+ *
+ * Omitted means today, so a same-day entry needs no thought.
+ *
+ * Both guards are here rather than on the model because the payload can
+ * answer them ALONE - no document, no session - which is the division
+ * `assertQuantityFitsUnit` draws from the other side.
+ *
+ * NOT IN THE FUTURE, because money that has not moved cannot be reconciled
+ * against anything; a minute of slack absorbs a client clock that runs fast.
+ * The refine runs per request on purpose - `.max(new Date())` would freeze the
+ * ceiling at the moment the server booted and reject every payment after it.
+ *
+ * NOT BEFORE 2000, which is a typo guard: a mistyped year ("0226-11-30") is
+ * otherwise accepted in silence and files the payment eighteen centuries from
+ * the period it belongs to, where no report will ever show it again.
+ */
+const valueDate = z.coerce
+  .date({
+    // Without this, an unparseable string coerces to an Invalid Date and Zod
+    // reports "expected date, received Date", which tells the admin nothing.
+    error:
+      "That transaction date could not be read - send a date like 2026-11-30",
+  })
+  .refine((d) => d.getTime() <= Date.now() + 60_000, {
+    message:
+      "The transaction date cannot be in the future - record the payment when the money actually moves",
+  })
+  .refine((d) => d.getFullYear() >= 2000, {
+    message: "That transaction date looks mistyped - it is before the year 2000",
+  })
+  .optional();
+
 const settlementDetailFields = {
   /**
    * The bank's reference, the cheque number, the transfer confirmation code -
@@ -69,6 +107,8 @@ const settlementDetailFields = {
    * write-offs, where no bank account is involved.
    */
   settlementFee: z.coerce.number().min(0).optional(),
+  /** When the money moved. Defaults to now. See `valueDate` above. */
+  transactionDate: valueDate,
 };
 
 export const supplierPaymentSchema = z.object({
@@ -145,6 +185,10 @@ export const writeOffSupplierInvoiceSchema = z.object({
   }),
   body: z.object({
     notes: z.string().trim().max(500).optional(),
+    // No reference or fee - nothing moved and no bank was involved - but a
+    // write-off still has a date, and backdating one into the period being
+    // closed is ordinary month-end work.
+    transactionDate: valueDate,
   }),
 });
 
@@ -156,6 +200,12 @@ export const reverseFinancialTransactionSchema = z.object({
   }),
   body: z.object({
     notes: z.string().trim().max(500).optional(),
+    // A reversal is its OWN event with its own value date, and it is not the
+    // original's: a cheque written on the 1st that the bank returns on the
+    // 12th un-pays the invoice on the 12th. Reversing a November payment in
+    // December is a December movement, so this defaults to now and is never
+    // copied from the row being reversed.
+    transactionDate: valueDate,
   }),
 });
 
