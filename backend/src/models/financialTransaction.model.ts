@@ -242,6 +242,17 @@ export interface IFinancialTransaction extends Document {
  *    ticket for less than the customer actually handed over and leave the
  *    difference nowhere. See the note on that field.
  */
+/**
+ * A blank string means "nothing was entered", so store nothing. Mongoose
+ * leaves an `undefined` path out of the document entirely, which is what keeps
+ * it out of a sparse index - and for `processorTransactionId` that is not
+ * tidiness but the idempotency guarantee itself; see the setter there.
+ * Whitespace-only counts as blank, since `trim` is applied as a setter too and
+ * the order of the two is not worth relying on.
+ */
+const blankToUndefined = (value: unknown) =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
+
 const financialTransactionSchema = new Schema<IFinancialTransaction>(
   {
     transactionType: {
@@ -302,6 +313,10 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
       type: String,
       trim: true,
       maxlength: 120,
+      // "" is not a reference, it is an empty form field. See the setter on
+      // processorTransactionId below for why this matters there; here it is
+      // only to keep junk out of the reconciliation index.
+      set: blankToUndefined,
       // The cheque number is the cheque's identity: a row saying "cheque,
       // 4,200" matches nothing on a statement and cannot be chased if it
       // bounces. Bank transfers are deliberately NOT required - in practice
@@ -313,7 +328,28 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
         return this.paymentMethod === "cheque";
       },
     },
-    processorTransactionId: { type: String, trim: true },
+    processorTransactionId: {
+      type: String,
+      trim: true,
+      /**
+       * EMPTY STRING -> ABSENT, AND THIS GUARDS THE IDEMPOTENCY INDEX.
+       *
+       * `sparse` skips documents where the path is MISSING - it knows nothing
+       * about empty values. An empty string is a value that is present, so it
+       * gets an index entry, and a unique index then treats every `""` as the
+       * same key: the SECOND ordinary cash payment submitted with
+       * `processorTransactionId: ""` fails with E11000 and the admin is told
+       * there is a duplicate charge that does not exist. The same trap
+       * applies to an explicit `null`.
+       *
+       * A form posting an untouched optional input sends `""`, so this is
+       * reachable from the UI rather than theoretical. The validator maps it
+       * to undefined too; this setter is here because the index is a
+       * correctness guarantee and must not depend on every future caller -
+       * a webhook handler, a script, a backfill - remembering to normalise.
+       */
+      set: blankToUndefined,
+    },
     settlementFee: {
       type: Number,
       default: 0,
@@ -429,6 +465,12 @@ financialTransactionSchema.index({ referenceType: 1, referenceId: 1 });
  * recording the same money twice. This is the one index here that is a
  * CORRECTNESS guarantee rather than a performance one.
  */
+
+//!  sparse: true means only index documents where the field is present, so the cash, cheque, store-credit and write-off rows — the overwhelming majority — are simply not in the index. It doesn't weaken the guarantee; it's what makes the guarantee applicable only where it's meaningful.
+
+//! Two traps worth knowing:
+
+//! Never write processorTransactionId: null explicitly. An explicit null is a present value, so it gets indexed, and the second such row collides
 financialTransactionSchema.index(
   { processorTransactionId: 1 },
   { unique: true, sparse: true },

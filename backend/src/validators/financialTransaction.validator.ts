@@ -28,18 +28,35 @@ const moneyAmount = z.coerce
  * checks the shape; the schema checks the pairing. Same division as
  * `assertQuantityFitsUnit`, which needs the product document to decide.
  */
+/**
+ * A blank or whitespace-only string is an untouched form field, not a value:
+ * map it to undefined so nothing is stored. Without this, `""` passes
+ * `z.string()` happily and reaches the database as a present-but-empty value -
+ * which on `processorTransactionId` is indexed by the UNIQUE sparse index, so
+ * the second payment sent that way is rejected as a duplicate charge that
+ * never existed. A 400 would be the wrong answer too: the field is optional,
+ * and an empty input means the admin left it alone.
+ *
+ * Same shape as `booleanish` in the product validator - preprocess, because
+ * the fix has to happen before the string rules run.
+ */
+const optionalReference = z.preprocess(
+  (val) => (typeof val === "string" && val.trim() === "" ? undefined : val),
+  z.string().trim().max(120).optional(),
+);
+
 const settlementDetailFields = {
   /**
    * The bank's reference, the cheque number, the transfer confirmation code -
    * whatever the statement will show. REQUIRED BY THE MODEL for `cheque`.
    */
-  externalReference: z.string().trim().max(120).optional(),
+  externalReference: optionalReference,
   /**
    * The processor's own id for the charge. Normally filled in by a card or
    * Stripe integration rather than typed; accepted here so a payment taken on
    * a terminal can be keyed in with the slip's transaction id.
    */
-  processorTransactionId: z.string().trim().max(120).optional(),
+  processorTransactionId: optionalReference,
   /**
    * The fee WE bore to move this money - a card percentage, a wire charge, a
    * cheque handling fee. Never the counterparty's own bank charges, which were
