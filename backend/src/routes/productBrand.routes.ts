@@ -10,7 +10,7 @@ import { validate } from "../middleware/validateMiddleware";
 import {
   createProductBrandSchema,
   updateProductBrandSchema,
-} from "../validators/productBrandValidator";
+} from "../validators/productBrand.validator";
 import { paramIdSchema } from "../validators/commen";
 
 const router = express.Router();

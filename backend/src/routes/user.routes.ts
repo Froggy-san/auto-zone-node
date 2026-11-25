@@ -29,7 +29,7 @@ import {
   updatePasswordSchema,
   updateUserByAdminSchema,
   updateUserSchema,
-} from "../validators/userValidator";
+} from "../validators/user.validator";
 import { paramIdSchema } from "../validators/commen";
 
 const router = express.Router();

@@ -1,3 +1,4 @@
+//! UNUSED SCHEMA AND MOST LIKELY WILL BE DELETED IN THE FUTURE. THIS IS A PLACEHOLDER FOR NOW.
 import mongoose, { Schema, Document } from "mongoose";
 
 interface IRestocking extends Document {

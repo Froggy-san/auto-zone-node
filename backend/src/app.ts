@@ -28,6 +28,7 @@ import supplierReturnRouter from "./routes/supplierReturn.routes";
 import stockAdjustmentRouter from "./routes/stockAdjustment.routes";
 import financialTransactionRouter from "./routes/financialTransaction.routes";
 import qs from "qs";
+
 const app = express();
 // Override Express default query parser with explicit, powerful native 'qs' parsing
 // app.use((req, res, next) => {
