@@ -11,18 +11,42 @@ class APIFeatures {
     const excludedFields = ["page", "sort", "limit", "fields"];
     excludedFields.forEach((el) => delete queryObj[el]);
 
-    // 2. Automatically map non-prefixed operators (e.g., gte -> $gte, or -> $or, regex -> $regex)
-    // This allows both explicit frontend contracts ($or) and flat inputs to parse flawlessly
+    // 2. Map non-prefixed operators onto Mongo's: ?price[gte]=100 arrives as
+    //    { price: { gte: "100" } } and has to become { price: { $gte: 100 } }.
+    //
+    //    THE OLD PATTERN NEVER MATCHED ANYTHING. `(?<!\b)\b` asks for a
+    //    position that is simultaneously not a word boundary and a word
+    //    boundary, so it is unsatisfiable - the comment claiming it meant
+    //    "not preceded by a $" described `(?<!\$)`, which is not what was
+    //    written. Every documented operator query therefore reached Mongo
+    //    unprefixed, and `{ price: { gte: "100" } }` is not an error there: it
+    //    is read as an equality match against that literal sub-document, so
+    //    `?price[gte]=100` silently returned nothing instead of failing.
+    //
+    //    THE MATCH IS ON JSON KEYS ONLY - the trailing `":` - and that is why
+    //    it is done this way rather than by repairing the lookbehind. Matching
+    //    the bare words rewrites them inside VALUES too, so a search for
+    //    `made in japan` becomes `made $in japan` and `brake or clutch`
+    //    becomes `brake $or clutch`. `in`, `or` and `options` are ordinary
+    //    English words; they are operators only in key position.
+    //
+    //    An already-prefixed key cannot be hit twice: in `"$gte":` the
+    //    character after the quote is `$`, not `g`, so the pattern does not
+    //    match it, which is why no lookbehind is needed at all.
+    //
+    //    Values stay strings here on purpose - Mongoose casts them against the
+    //    schema path when the query runs, which is what turns "100" into a
+    //    number, a hex string into an ObjectId, and an `exists` of "false"
+    //    into the boolean false. Coercing them here would mean guessing the
+    //    type of a path this class cannot see.
     let queryStr = JSON.stringify(queryObj);
-    // The (?<!\$) means: Match these words ONLY if they are NOT preceded by a $
     queryStr = queryStr.replace(
-      /(?<!\b)\b(gte|gt|lte|lt|or|in|regex|options)\b/g,
-      (match) => `$${match}`,
+      /"(gte|gt|lte|lt|ne|nin|in|or|and|exists|regex|options)":/g,
+      (_match, op) => `"$${op}":`,
     );
     this.filtersObj = JSON.parse(queryStr);
   }
   filter() {
-    console.log(this.filtersObj.$or, "APPLIED FILTERS IN THE CLASS");
     this.query = this.query.find(this.filtersObj);
     return this;
   }
