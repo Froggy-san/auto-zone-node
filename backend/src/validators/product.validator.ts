@@ -15,6 +15,18 @@ const moreDetailSchema = z.object({
   table: z.array(detailTableSchema).default([]),
 });
 
+/**
+ * `z.coerce.boolean()` is NOT usable for a flag that arrives over multipart:
+ * it runs `Boolean(value)`, and `Boolean("false") === true`, so the string a
+ * form sends for an unchecked box sets the flag instead of clearing it. Every
+ * boolean on this schema has to go through here.
+ */
+const booleanish = z.preprocess((val) => {
+  if (val === "true" || val === true) return true;
+  if (val === "false" || val === false) return false;
+  return val;
+}, z.boolean());
+
 // body: z.object({}) here we are telling that the createProductSchema is an object that contains the body object in it
 export const createProductSchema = z.object({
   body: z.object({
@@ -26,7 +38,12 @@ export const createProductSchema = z.object({
     unitOfMeasurement: z.enum(UNITS_OF_MEASUREMENTS).default("unit"),
     stock: z.coerce.number().int().nonnegative().optional(),
     minStockLevel: z.coerce.number().int().nonnegative().optional(),
-    isAvailable: z.coerce.boolean().optional(),
+    isAvailable: booleanish.optional(),
+    /**
+     * Retire the product from the catalogue instead of deleting it - the only
+     * route open once any document references it. See IProduct.isArchived.
+     */
+    isArchived: booleanish.optional(),
 
     // Now expecting an array of string IDs, not numbers
     generations: z.preprocess((val) => {

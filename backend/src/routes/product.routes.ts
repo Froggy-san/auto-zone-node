@@ -13,7 +13,7 @@ import { validate } from "../middleware/validateMiddleware";
 import {
   createProductSchema,
   updateProductSchema,
-} from "../validators/productValidator";
+} from "../validators/product.validator";
 import { ensureArray } from "../middleware/ensureArrayMiddleware";
 import { deleteMultipleIdsSchema, paramIdSchema } from "../validators/commen";
 

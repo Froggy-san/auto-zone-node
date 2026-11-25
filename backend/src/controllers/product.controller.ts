@@ -11,6 +11,122 @@ import APIFeatures from "../utils/apiFeatures";
 import multer from "multer";
 import mongoose from "mongoose";
 import StockLogs, { IStockLog } from "../models/stockLogsModel";
+import { SupplierInvoice } from "../models/supplierInvoice.model";
+import { SupplierReturn } from "../models/supplierReturn.model";
+import { StockAdjustment } from "../models/stockAdjustment.model";
+import { DebitCreditNote } from "../models/debitCreditNote.model";
+import { ProductSold } from "../models/productSold.model";
+
+/**
+ * WHY A REFERENCED PRODUCT CANNOT BE DELETED
+ * ------------------------------------------
+ * Every document below stores a product id and prices itself from it. Delete
+ * the product and the id stops resolving: an invoice line, a return line, a
+ * sold line and a stock log all keep their numbers but lose the name of what
+ * the numbers were about, so a priced, auditable history turns into blanks -
+ * and `isStockTouched`, every valuation report and the WAC arithmetic lose the
+ * rows they depend on. Nothing here is recoverable afterwards, which is why
+ * the delete is refused rather than cascaded.
+ *
+ * The admin almost always wants `isArchived` instead: stop offering the part,
+ * keep everything it was involved in. The refusal says so.
+ *
+ * One query per collection, each filtered to the ids in hand and projected to
+ * the product path alone, so a delete of one product does not load the
+ * garage's entire trading history. `distinct` returns the values of an array
+ * path from every MATCHED document, which for `items.product` includes the
+ * other products sharing a document - hence the intersection below.
+ */
+const PRODUCT_REFERENCE_SOURCES: {
+  model: mongoose.Model<any>;
+  path: string;
+  label: string;
+}[] = [
+  { model: StockLogs, path: "product", label: "stock movement history" },
+  {
+    model: SupplierInvoice,
+    path: "items.product",
+    label: "supplier invoices",
+  },
+  { model: SupplierReturn, path: "items.product", label: "supplier returns" },
+  {
+    model: StockAdjustment,
+    path: "items.product",
+    label: "stock adjustments",
+  },
+  { model: ProductSold, path: "product", label: "sold / service lines" },
+  {
+    model: DebitCreditNote,
+    path: "items.product",
+    label: "debit / credit notes",
+  },
+];
+
+/**
+ * Maps each of `ids` that is referenced to the human labels of what references
+ * it. An id absent from the map is free to delete.
+ */
+const findProductReferences = async (ids: string[]) => {
+  const wanted = new Set(ids.map(String));
+  const blocked = new Map<string, string[]>();
+
+  await Promise.all(
+    PRODUCT_REFERENCE_SOURCES.map(async ({ model, path, label }) => {
+      const found: any[] = await model.distinct(path, {
+        [path]: { $in: ids },
+      });
+      for (const value of found) {
+        const key = String(value);
+
+        if (!wanted.has(key)) continue; // a sibling line on the same document
+
+        const labels = blocked.get(key) || [];
+
+        if (!labels.includes(label)) labels.push(label);
+        blocked.set(key, labels);
+      }
+    }),
+  );
+
+  return blocked;
+};
+
+/**
+ * Throws a 409 naming every product that cannot go and why. All-or-nothing on
+ * purpose for the bulk route: deleting the deletable half of a selection and
+ * reporting the rest leaves the admin unsure what actually happened, and the
+ * files are already gone by then.
+ */
+const assertProductsAreDeletable = async (
+  products: { _id: any; name: string; stock: number }[],
+) => {
+  const withStock = products.filter((p) => (p.stock || 0) > 0);
+  if (withStock.length) {
+    throw new AppError(
+      `${withStock
+        .map((p) => `${p.name} (${p.stock} in stock)`)
+        .join(", ")} still ${
+        withStock.length === 1 ? "has" : "have"
+      } stock on hand. Deleting would write that inventory value off with no record of where it went - adjust the stock to zero first, or archive the product to take it off the catalogue and keep it.`,
+      409,
+    );
+  }
+
+  const blocked = await findProductReferences(
+    products.map((p) => String(p._id)),
+  );
+  if (!blocked.size) return;
+
+  const detail = products
+    .filter((p) => blocked.has(String(p._id)))
+    .map((p) => `${p.name} (${blocked.get(String(p._id))!.join(", ")})`)
+    .join("; ");
+
+  throw new AppError(
+    `Cannot delete ${detail}. A product named by any document has to stay, or that document's history stops resolving. Archive it instead (PATCH /api/v1/products/:id with isArchived: true) to take it off the catalogue and keep every record it appears on.`,
+    409,
+  );
+};
 
 export async function updateAndLogProductStocks(
   logs: IStockLog[],
@@ -491,6 +607,10 @@ export const deleteProduct = catchAsync(
 
     if (!product) return next(new AppError(`Failed to find Id ${id}`, 404));
 
+    // Before anything is unlinked from disk: the images go with the product,
+    // and a refusal after they are gone is not a refusal.
+    await assertProductsAreDeletable([product]);
+
     if (product.productImages?.length) {
       const imagesToDelete = product.productImages?.map((img) => img.imageUrl);
       deleteFiles(imagesToDelete);
@@ -518,18 +638,21 @@ export const deleteMultipleProducts = catchAsync(
       return next(new AppError("No products found with those IDs", 404));
     }
 
-    // 2. Extract all image URLs safely
+    // 2. All or nothing, and before the files are deleted.
+    await assertProductsAreDeletable(productsToDelete);
+
+    // 3. Extract all image URLs safely
     // .flatMap handles the nested arrays, .map grabs the specific string
     const allImgs = productsToDelete.flatMap((product) =>
       product.productImages.map((img) => img.imageUrl),
     );
 
-    // 3. Delete physical files
+    // 4. Delete physical files
     if (allImgs.length > 0) {
       deleteFiles(allImgs);
     }
 
-    // 4. Delete from Database
+    // 5. Delete from Database
     await Product.deleteMany({ _id: { $in: ids } });
 
     res.status(204).json({

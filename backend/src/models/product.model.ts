@@ -16,6 +16,30 @@ export interface IProduct extends Document {
   stock: number;
   // costPrice: number; This got replaced with the weightedAverageCost
   isAvailable: boolean;
+  /**
+   * RETIRED FROM THE CATALOGUE - not deleted.
+   *
+   * A product that any document references cannot be deleted (see
+   * `assertProductsAreDeletable`): an invoice line, a stock log or a sold line
+   * naming an id that no longer resolves turns a priced, auditable history
+   * into blanks. Archiving is what the admin actually wants in that case -
+   * "stop offering this, keep the history" - and it is reversible.
+   *
+   * DISTINCT FROM `isAvailable`, which answers "is there stock to sell right
+   * now?" and is derived from `stock`. A product can be available and archived
+   * (units left on the shelf of a line being discontinued) or unarchived and
+   * unavailable (ordinary stock-out), so one flag cannot carry both.
+   *
+   * Deliberately NOT filtered out by a query hook. Mongoose runs `pre("find")`
+   * hooks for populate too, so a default filter here would blank the product
+   * on every invoice line, return line and stock log that references an
+   * archived part - exactly the history archiving exists to protect. The flag
+   * is a plain queryable field and the catalogue screen filters on it
+   * (`?isArchived=false`).
+   */
+  isArchived: boolean;
+  /** When it was retired, for the "discontinued this year" view. */
+  archivedAt?: Date;
   generations: mongoose.Types.ObjectId[];
   moreDetails: MoreDetail[];
   category: mongoose.Types.ObjectId;
@@ -99,6 +123,12 @@ const productSchema = new Schema<IProduct>(
       type: Boolean,
       default: true,
     },
+    // See IProduct.isArchived: retire from the catalogue, keep the history.
+    isArchived: {
+      type: Boolean,
+      default: false,
+    },
+    archivedAt: { type: Date },
 
     moreDetails: [moreDetailSchema],
     // Relationships (SQL Foreign Keys -> MongoDB References)
@@ -144,11 +174,39 @@ const productSchema = new Schema<IProduct>(
 );
 
 productSchema.pre("save", function () {
+  // Archiving is a dated event, so the date is derived from the flag rather
+  // than accepted alongside it - two sources of truth for one fact otherwise,
+  // and unarchiving would leave a stale `archivedAt` behind.
+  if (this.isModified("isArchived")) {
+    this.archivedAt = this.isArchived ? new Date() : undefined;
+  }
+
   if (this.isModified("isAvailable")) return; // if the user explicitly sets the is available on the front end, then use that value.
   if (this.isModified("stock")) {
     this.isAvailable = this.stock > 0;
   }
 });
+
+/**
+ * The same stamp for the PATCH path. `updateProduct` goes through
+ * `findByIdAndUpdate`, which does not run `pre("save")` at all, so without
+ * this the flag would flip from the API and leave `archivedAt` empty - the
+ * one field that makes the flag reportable.
+ */
+productSchema.pre("findOneAndUpdate", function () {
+  const update = this.getUpdate() as Record<string, any> | null;
+  if (!update) return;
+
+  const next = update.isArchived ?? update.$set?.isArchived;
+  if (next === undefined) return;
+
+  const archived = next === true || next === "true";
+  this.set("archivedAt", archived ? new Date() : undefined);
+});
+
+// The catalogue screen's main filter, and the only field it is ever combined
+// with is the name search.
+productSchema.index({ isArchived: 1, name: 1 });
 
 // productSchema.pre("findOne", function (this: Query<any, any>, next : NextFunction) {
 //   // Get the fields being selected in the query
