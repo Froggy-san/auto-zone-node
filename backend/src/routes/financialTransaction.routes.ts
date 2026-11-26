@@ -4,6 +4,8 @@ import { validate } from "../middleware/validateMiddleware";
 import {
   addServicePayment,
   getAllFinancialTransactions,
+  markTransactionBounced,
+  markTransactionCleared,
   getFinancialTransaction,
   issueServiceRefund,
   payDebitNote,
@@ -15,6 +17,8 @@ import {
   receiveSupplierRefund,
 } from "../controllers/financialTransaction.controller";
 import {
+  markTransactionBouncedSchema,
+  markTransactionClearedSchema,
   payDebitNoteSchema,
   paySupplierInvoiceSchema,
   receiveCreditNoteRefundSchema,
@@ -100,6 +104,22 @@ router.post(
   "/:transactionId/reverse",
   validate(reverseFinancialTransactionSchema),
   reverseFinancialTransaction,
+);
+
+// Clearing: a row is recorded when the money moves commercially, and these
+// two say what the bank did about it. Only a `pending` row (today, only a
+// cheque) can take either. A bounce also REVERSES the row - the money never
+// arrived, so the document it settled is owing again.
+router.patch(
+  "/:transactionId/clear",
+  validate(markTransactionClearedSchema),
+  markTransactionCleared,
+);
+
+router.patch(
+  "/:transactionId/bounce",
+  validate(markTransactionBouncedSchema),
+  markTransactionBounced,
 );
 
 router.route("/").get(getAllFinancialTransactions);

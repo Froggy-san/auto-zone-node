@@ -60,6 +60,67 @@ export const isCashPaymentMethod = (
   (CASH_PAYMENT_METHODS as readonly string[]).includes(method);
 
 /**
+ * CLEARING: whether the money this row describes has actually settled at the
+ * bank. RECORDED IS NOT THE SAME AS SETTLED.
+ *
+ * - pending          recorded, not money yet. A cheque in someone's hands.
+ * - cleared          the bank has it (or it took it). Counts as cash.
+ * - failed           it did not settle - a bounced cheque, a returned
+ *                    transfer. The row is also REVERSED; see
+ *                    `markTransactionBounced`.
+ * - not_applicable   no bank was ever involved (`supplier_credit`,
+ *                    `write_off`), so there is nothing to clear. Same idea as
+ *                    the unused tracker on a `SupplierReturn`.
+ */
+export const CLEARING_STATUSES = [
+  "pending",
+  "cleared",
+  "failed",
+  "not_applicable",
+] as const;
+
+export type ClearingStatus = (typeof CLEARING_STATUSES)[number];
+
+/**
+ * THE DEFAULT A NEW ROW GETS, derived from the payment method - never taken
+ * from the client, for the same reason `StockAdjustment.adjustmentType` is
+ * derived: the data already says it.
+ *
+ * Only `cheque` starts `pending`, because it is the one method where the gap
+ * between recording and settling is both systematic and visible to the admin:
+ * they write it, hand it over, and the bank moves days later or returns it.
+ *
+ * CARDS AND STRIPE ARE A KNOWN, DELIBERATE COMPROMISE. They genuinely are not
+ * settled when recorded - a charge is captured now and paid out on a rolling
+ * schedule, and can be clawed back by a dispute for months - so `pending`
+ * would be the honest value. But nothing can currently move them OFF pending:
+ * that needs the Stripe webhooks (`payout.paid`,
+ * `charge.dispute.created`), because a payout is not something an admin reads
+ * off a slip. Marking them pending today would make every card payment
+ * invisible to cash reports for ever, which is a worse error than the payout
+ * lag. When Stripe lands, this function is where they move to `pending`.
+ *
+ * A bank transfer is `cleared` because of HOW it is recorded rather than how
+ * fast banks are: the admin types it in after seeing it on the statement, so
+ * it has already settled by the time a row exists.
+ */
+export const deriveClearingStatus = (method: string): ClearingStatus => {
+  if (!isCashPaymentMethod(method)) return "not_applicable";
+  return method === "cheque" ? "pending" : "cleared";
+};
+
+/**
+ * THE FILTER EVERY CASH REPORT MUST USE. Exported as one object so the rule
+ * cannot be half-remembered: filtering on `CASH_PAYMENT_METHODS` alone counts
+ * an uncleared cheque as money in the bank from the moment it is typed, which
+ * is the same error as booking a receivable the counterparty has not accepted.
+ */
+export const clearedCashFilter = () => ({
+  paymentMethod: { $in: [...CASH_PAYMENT_METHODS] },
+  clearingStatus: "cleared" as const,
+});
+
+/**
  * - income      money IN from a customer (service payments, parts sold)
  * - expense     money OUT to settle something we owe (supplier invoice, debit note)
  * - refund_in   money coming BACK to us — reversal of a purchase (supplier refund).
@@ -146,6 +207,41 @@ export interface IFinancialTransaction extends Document {
    * the bank-charges figure.
    */
   settlementFee: number;
+  /**
+   * WHETHER THIS MONEY HAS ACTUALLY SETTLED AT THE BANK - see
+   * `CLEARING_STATUSES`. Derived from `paymentMethod` on insert by the
+   * pre("validate") hook and moved afterwards only by the two clearing
+   * endpoints, never by the client.
+   *
+   * WHY A ROW EXISTS BEFORE THE MONEY CLEARS AT ALL. The alternative - record
+   * nothing until the cheque clears - is worse in three ways, and all three
+   * are the reasons real ledgers do it this way:
+   *
+   *  1. Handing over the cheque DISCHARGES the obligation. The invoice is
+   *     settled as far as the supplier is concerned, so an unrecorded cheque
+   *     leaves it reading unpaid and invites the admin to pay it a second
+   *     time.
+   *  2. The cheque is a real instrument out of our chequebook, in someone
+   *     else's hands, cashable. Not recording it means the system has no idea
+   *     what has been committed.
+   *  3. "Outstanding cheques" is a standard bank-reconciliation line - book
+   *     balance minus cheques not yet presented IS the bank balance. That
+   *     report is impossible if unpresented cheques are not in the books.
+   *
+   * So the row is written when the money moves commercially, and this field
+   * carries the fact that the bank has not caught up. Cash reports filter on
+   * `clearedCashFilter()`; the outstanding-cheques report is the `pending`
+   * rows.
+   */
+  clearingStatus: ClearingStatus;
+  /**
+   * WHEN IT CLEARED, and only that - a failed row never gets a date here.
+   * That is deliberate rather than lazy: a bounce IS a reversal, so the date
+   * the bank returned the money is the `transactionDate` of the mirror row
+   * that `reversedByTransaction` points at. Keeping one date in one place
+   * means the two can never disagree about when the money came back.
+   */
+  clearedAt?: Date;
   /**
    * What the bank statement will show for this row.
    *
@@ -375,6 +471,21 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
           "A settlement fee needs a payment method where money actually moves; `{VALUE}` was recorded against store credit or a write-off, where no bank account is involved.",
       },
     },
+    clearingStatus: {
+      type: String,
+      enum: CLEARING_STATUSES,
+      required: true,
+      /**
+       * NO SCHEMA DEFAULT ON PURPOSE. A default is applied when the document
+       * is constructed, which would make "the client sent nothing" and "the
+       * default was applied" indistinguishable by the time the hook runs -
+       * and the hook has to be able to tell, because it must derive the value
+       * on a NEW row and leave an existing one alone. Marking a cheque
+       * cleared saves the document, which re-runs the hook; a hook that could
+       * not tell would stamp it straight back to `pending`.
+       */
+    },
+    clearedAt: { type: Date },
     /**
      * Derived from `amount`, `settlementFee` and the direction of
      * `transactionType`, and written by the pre("validate") hook below -
@@ -444,6 +555,18 @@ export const computeNetCashAmount = (row: {
  */
 financialTransactionSchema.pre("validate", function () {
   this.netCashAmount = computeNetCashAmount(this);
+
+  /**
+   * Derive the clearing status on a NEW row only. `isNew` is not used here
+   * because an insert whose status is already set (a backfill, a future
+   * webhook handler creating an already-settled row) should keep what it was
+   * given; the question is whether the field has a value, not whether the
+   * document is new. Either way the clearing endpoints can move it afterwards
+   * without this hook stamping their work back to the default.
+   */
+  if (!this.clearingStatus) {
+    this.clearingStatus = deriveClearingStatus(this.paymentMethod);
+  }
 });
 
 // Serves reopenShortClosedItem and reverseFinancialTransaction: the live
@@ -487,6 +610,13 @@ financialTransactionSchema.index({ externalReference: 1 }, { sparse: true });
 // This is half of what storing `netCashAmount` bought - the sums become a
 // plain `$group` over an indexed range instead of a scan with a `$cond`.
 financialTransactionSchema.index({ transactionDate: 1, paymentMethod: 1 });
+
+// Serves the outstanding-cheques report ("what have we written that the bank
+// has not taken yet?") and the cleared-cash figure. `clearingStatus` leads
+// because it is the selective half - `pending` is a handful of rows out of the
+// whole ledger - and `transactionDate` follows so the report comes out in
+// order, and ages ("outstanding 40 days") can be ranged on, without a sort.
+financialTransactionSchema.index({ clearingStatus: 1, transactionDate: 1 });
 
 export const FinancialTransaction = mongoose.model<IFinancialTransaction>(
   MODEL_NAMES.FINANCIAL_TRANSACTION,

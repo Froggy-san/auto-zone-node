@@ -19,7 +19,7 @@
  * after the client had already been told a rolled-back write succeeded.
  */
 import { Request, Response } from "express";
-import { Types } from "mongoose";
+import { ClientSession, Types } from "mongoose";
 import { AppError } from "../utils/appError";
 import { MAX_WRITE_OFF_LIMIT } from "../constants";
 import { catchAsync } from "../utils/catchAsync";
@@ -27,6 +27,7 @@ import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { SupplierReturn } from "../models/supplierReturn.model";
 import {
   FinancialTransaction,
+  IFinancialTransaction,
   isCashPaymentMethod,
   TransactionType,
 } from "../models/financialTransaction.model";
@@ -38,6 +39,8 @@ import { getAll, getOne } from "../utils/controllerFactory";
 import { Supplier } from "../models/supplier.model";
 import { DebitCreditNote } from "../models/debitCreditNote.model";
 import {
+  MarkTransactionBouncedInput,
+  MarkTransactionClearedInput,
   PayDebitNoteInput,
   PaySupplierInvoiceInput,
   ReceiveCreditNoteRefundInput,
@@ -999,15 +1002,41 @@ const MIRROR_TRANSACTION_TYPE: Record<TransactionType, TransactionType> = {
   refund_out: "income",
 };
 
-export const reverseFinancialTransaction = catchAsync(
-  async (req: Request, res: Response) => {
-    const { transactionId } = req.params;
-    const { notes, transactionDate }: ReverseFinancialTransactionInput =
-      req.body;
-    const user = req.user;
-    if (!user) throw new AppError("Unauthorized", 401);
-
-    const result = await runTransactionWithRetry(async (session) => {
+/**
+ * THE REVERSAL ITSELF, extracted so it can run inside somebody else's
+ * transaction. `reverseFinancialTransaction` is the endpoint; the bounce
+ * endpoint calls this directly, because a bounced cheque is not "mark it
+ * failed and then please remember to reverse it" - the reversal IS what a
+ * bounce means, and leaving it to a second call would let an admin mark a
+ * cheque failed while the invoice still reads paid.
+ *
+ * That is a departure from the rule `reopenShortClosedItem` follows (refuse,
+ * and point at the reverse endpoint), and the difference is what the caller
+ * is asking for: reopening a short-close is an INVENTORY operation whose
+ * ledger consequences would be a hidden side effect, while a bounce is a
+ * statement about this exact row and nothing else.
+ *
+ * Takes a `session` and never opens its own, so the caller decides what is
+ * atomic with what.
+ */
+const performReversal = async ({
+  transactionId,
+  notes,
+  transactionDate,
+  userId,
+  session,
+  describe,
+}: {
+  transactionId: string;
+  notes?: string;
+  transactionDate?: Date;
+  userId: Types.ObjectId;
+  session: ClientSession;
+  /** Overrides the mirror's description, so a bounce can say why. */
+  describe?: (original: IFinancialTransaction, amount: number) => string;
+}) => {
+  {
+    {
       const original =
         await FinancialTransaction.findById(transactionId).session(session);
       if (!original) throw new AppError("Transaction not found", 404);
@@ -1262,9 +1291,11 @@ export const reverseFinancialTransaction = catchAsync(
              * is its own charge with its own id, recorded as its own row.
              */
             externalReference: original.externalReference,
-            description: `Reversal of ${original.transactionType} ${amount} recorded on ${original.transactionDate.toISOString().slice(0, 10)}.`,
+            description: describe
+              ? describe(original, amount)
+              : `Reversal of ${original.transactionType} ${amount} recorded on ${original.transactionDate.toISOString().slice(0, 10)}.`,
             notes,
-            recordedBy: user._id,
+            recordedBy: userId,
             /**
              * The REVERSAL'S OWN value date, deliberately not the original's.
              * A cheque written on the 1st that the bank returns on the 12th
@@ -1289,11 +1320,176 @@ export const reverseFinancialTransaction = catchAsync(
       }
 
       return { reversal: mirror, reversed: original, affected };
-    });
+    }
+  }
+};
+
+export const reverseFinancialTransaction = catchAsync(
+  async (req: Request, res: Response) => {
+    const { transactionId } = req.params;
+    const { notes, transactionDate }: ReverseFinancialTransactionInput =
+      req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) =>
+      performReversal({
+        transactionId: transactionId as string,
+        notes,
+        transactionDate,
+        userId: user._id as Types.ObjectId,
+        session,
+      }),
+    );
 
     return res.status(200).json({
       status: "success",
       message: "Transaction reversed",
+      data: result,
+    });
+  },
+);
+
+// =============================================================================
+// CLEARING
+// =============================================================================
+/**
+ * A row is written when the money moves COMMERCIALLY - the cheque is handed
+ * over, the invoice is settled as far as the supplier is concerned - and these
+ * two endpoints record what the bank did about it afterwards. See
+ * `IFinancialTransaction.clearingStatus` for why the row is not simply
+ * withheld until it clears.
+ *
+ * Only a `pending` row can be cleared or bounced, and the refusals are worded
+ * apart because each one means something different to whoever is looking at
+ * it:
+ *  - `cleared`         already done; saying so again is a no-op, not an error
+ *                      worth hiding behind a vague message.
+ *  - `failed`          already bounced AND reversed. Clearing it now would
+ *                      claim money arrived that was reversed out.
+ *  - `not_applicable`  store credit or a write-off. No bank was ever involved.
+ */
+const assertClearable = (tx: IFinancialTransaction) => {
+  if (tx.clearingStatus === "cleared") {
+    throw new AppError(
+      `This payment is already marked cleared${tx.clearedAt ? ` (${tx.clearedAt.toISOString().slice(0, 10)})` : ""}.`,
+      400,
+    );
+  }
+  if (tx.clearingStatus === "failed") {
+    throw new AppError(
+      "This payment already bounced and was reversed. Record the replacement payment as a new transaction rather than clearing this one.",
+      400,
+    );
+  }
+  if (tx.clearingStatus === "not_applicable") {
+    throw new AppError(
+      `A '${tx.paymentMethod}' settlement never passes through a bank, so there is nothing to clear.`,
+      400,
+    );
+  }
+};
+
+/**
+ * The bank took it. Nothing financial moves: the document was settled when the
+ * row was written, so this changes only whether the row counts as CASH ON HAND
+ * (`clearedCashFilter()`) and whether it still shows on the outstanding-cheques
+ * report. No ledger row, no balance delta - which is exactly why it is a
+ * status change on an append-only row and not an edit of one: no amount, no
+ * method and no date of record is touched.
+ */
+export const markTransactionCleared = catchAsync(
+  async (req: Request, res: Response) => {
+    const { transactionId } = req.params;
+    const { clearedAt }: MarkTransactionClearedInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const tx =
+        await FinancialTransaction.findById(transactionId).session(session);
+      if (!tx) throw new AppError("Transaction not found", 404);
+
+      assertClearable(tx);
+
+      tx.clearingStatus = "cleared";
+      // The date the BANK settled it, which is not today when the admin is
+      // working through a statement for last week. Defaults to now.
+      tx.clearedAt = clearedAt ?? new Date();
+      await tx.save({ session });
+
+      return { transaction: tx };
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message: "Payment marked cleared",
+      data: result,
+    });
+  },
+);
+
+/**
+ * It did not settle - a bounced cheque, a returned transfer.
+ *
+ * TWO THINGS HAPPEN, IN ONE TRANSACTION, AND THE SECOND IS THE POINT: the row
+ * is stamped `failed`, and then REVERSED through the ordinary machinery. The
+ * money never arrived, so the invoice has to go back to owing, the supplier
+ * balance has to come back, and `paymentStatus` has to re-derive - and
+ * `performReversal` is the one piece of code that walks all of that back
+ * correctly, whichever kind of document the row settled.
+ *
+ * WHY NOT JUST FLIP THE STATUS. Because the ledger is append-only and the
+ * ORIGINAL ROW ALREADY MOVED THINGS: it raised `amountPaid`, moved
+ * `paymentStatus`, lowered `totalUnpaidInvoices`, possibly drew store credit
+ * off another document. A status field cannot un-move any of that; only an
+ * opposing row can, and that is what a reversal is. The status says why the
+ * reversal exists; the reversal is what fixes the books.
+ *
+ * The mirror's `transactionDate` is the day the BANK RETURNED IT, which is why
+ * it is accepted here and not copied from the original: a cheque written on
+ * the 1st and returned on the 12th was genuinely paid for eleven days, and
+ * filing both halves in one period would hide a cross-month bounce in both.
+ *
+ * ORDER MATTERS. The status is saved FIRST, because `performReversal` loads
+ * its own copy of the document and stamps `reversedByTransaction` on it;
+ * reversing first and marking second would write a stale copy back and lose
+ * that link.
+ */
+export const markTransactionBounced = catchAsync(
+  async (req: Request, res: Response) => {
+    const { transactionId } = req.params;
+    const { notes, transactionDate }: MarkTransactionBouncedInput = req.body;
+    const user = req.user;
+    if (!user) throw new AppError("Unauthorized", 401);
+
+    const result = await runTransactionWithRetry(async (session) => {
+      const tx =
+        await FinancialTransaction.findById(transactionId).session(session);
+      if (!tx) throw new AppError("Transaction not found", 404);
+
+      assertClearable(tx);
+
+      tx.clearingStatus = "failed";
+      await tx.save({ session });
+
+      const reversal = await performReversal({
+        transactionId: transactionId as string,
+        notes,
+        transactionDate,
+        userId: user._id as Types.ObjectId,
+        session,
+        describe: (original, amount) =>
+          `Bounced ${original.paymentMethod}${original.externalReference ? ` ${original.externalReference}` : ""}: ${amount} returned unpaid by the bank.`,
+      });
+
+      return reversal;
+    });
+
+    return res.status(200).json({
+      status: "success",
+      message:
+        "Payment marked as bounced and reversed. The document it settled is owing again.",
       data: result,
     });
   },

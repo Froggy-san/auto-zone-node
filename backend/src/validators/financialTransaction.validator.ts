@@ -209,6 +209,36 @@ export const reverseFinancialTransactionSchema = z.object({
   }),
 });
 
+/**
+ * CLEARING. A row is recorded when the money moves commercially; these say
+ * what the bank did afterwards. Neither takes an amount or a method - a
+ * clearing event is a statement ABOUT an existing row, and anything else it
+ * could carry would be an edit of an append-only row by another name.
+ */
+export const markTransactionClearedSchema = z.object({
+  params: z.object({
+    transactionId: objectIdSchema,
+  }),
+  body: z.object({
+    // When the BANK settled it, which is not today when the admin is working
+    // through last week's statement. Defaults to now.
+    clearedAt: valueDate,
+  }),
+});
+
+export const markTransactionBouncedSchema = z.object({
+  params: z.object({
+    transactionId: objectIdSchema,
+  }),
+  body: z.object({
+    notes: z.string().trim().max(500).optional(),
+    // The day the bank RETURNED it, which becomes the reversal's value date -
+    // a cheque written on the 1st and bounced on the 12th was genuinely paid
+    // for eleven days, and both halves must not land in one period.
+    transactionDate: valueDate,
+  }),
+});
+
 // Correcting how a credit note will be made good. The only field on a note
 // that may change after creation; see the controller for why.
 export const updateCreditNoteRefundMethodSchema = z.object({
@@ -261,4 +291,12 @@ export type WriteOffSupplierInvoiceInput = z.infer<
 
 export type ReverseFinancialTransactionInput = z.infer<
   typeof reverseFinancialTransactionSchema
+>["body"];
+
+export type MarkTransactionClearedInput = z.infer<
+  typeof markTransactionClearedSchema
+>["body"];
+
+export type MarkTransactionBouncedInput = z.infer<
+  typeof markTransactionBouncedSchema
 >["body"];
