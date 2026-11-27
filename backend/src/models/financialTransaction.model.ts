@@ -25,11 +25,43 @@ import { MODEL_NAMES, ReferenceType } from "../@types/modelNames";
  * Debit notes are not a payment method: they increase what we owe and are
  * PAID with one of the methods below.
  */
+/**
+ * WHAT THESE VALUES MEAN, AND THE ONE AMBIGUITY TO KNOW ABOUT.
+ *
+ * `credit_card` and `stripe` are both card payments and are NOT
+ * interchangeable - they are the two card CHANNELS, which differ in fees, in
+ * who carries the loss on a fraudulent card, and in how the money reaches the
+ * bank. Pinned down here because the names do not convey it, and a row
+ * written under the wrong reading cannot be told from a right one later.
+ *
+ * KNOWN LIMIT, recorded deliberately. This list conflates two independent
+ * facts: the INSTRUMENT the customer paid with (cash / card / cheque /
+ * transfer / store credit) and the CHANNEL it came through (in person, or
+ * online via a named processor). `credit_card` names an instrument while
+ * `stripe` names a vendor, which is the same shape of error as a single
+ * status field trying to carry both paperwork and payment - see the three
+ * statuses on `SupplierInvoice`. Two consequences: a chip insert processed by
+ * Stripe Terminal is both values at once and has no home, and a second
+ * gateway (Paymob, PayPal, a Fawry-style collection network) would extend
+ * this into a list of vendors, each needing its own clearing rule.
+ *
+ * Not fixed now because two channels do not justify a migration. If a third
+ * arrives, the fix is a separate `processor` path beside an instrument-only
+ * method, and the migration is mechanical precisely because the meaning is
+ * written down here: `credit_card` -> `card_present` + `processor: terminal`,
+ * `stripe` -> `card_online` + `processor: stripe`. What makes that expensive
+ * is a year of rows written under two readings, not the rename.
+ */
 export const FINANCIAL_PAYMENT_METHODS = [
   "cash",
   "bank_transfer",
+  // CARD PRESENT: chip or swipe on the shop's own terminal. Cleared BY HAND
+  // from the bank deposit - the acquirer batches a day's takings into one
+  // transfer, so one deposit covers many rows.
   "credit_card",
   "cheque",
+  // CARD NOT PRESENT: online, or a payment link, through Stripe. Will be
+  // cleared by webhook when that lands; see deriveClearingStatus.
   "stripe",
   "supplier_credit", // Spending store credit (a SupplierReturn or credit DebitCreditNote)
   "write_off", // Small balance forgiven to close a document (accounting only)
@@ -59,6 +91,14 @@ export const NON_CASH_PAYMENT_METHODS = [
  * idempotency guarantee and a unique index is only safe over values nobody
  * types. Everything else identifies itself through `externalReference`, which
  * is deliberately non-unique for exactly that reason.
+ *
+ * DOUBLES AS "ALL CARD TAKINGS", and use it for that rather than listing the
+ * values again. The two card channels are separate methods, so any report
+ * asking what came in on cards has to cover both - and a rule spread over two
+ * literals in two files is one somebody half-remembers, which is why
+ * `clearedCashFilter()` is also exported as a single object. The two lists
+ * coincide today because every machine-issued id here belongs to a card; if a
+ * non-card processor is ever added, split them rather than widening this one.
  */
 export const PROCESSOR_PAYMENT_METHODS = [
   "credit_card",
