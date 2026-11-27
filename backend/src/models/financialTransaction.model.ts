@@ -52,6 +52,22 @@ export const NON_CASH_PAYMENT_METHODS = [
   "write_off",
 ] as const satisfies readonly FinancialPaymentMethod[];
 
+/**
+ * Methods where a MACHINE issues an id for the payment - a card terminal or a
+ * payment processor. These are the only methods that may carry a
+ * `processorTransactionId`, because that field's unique index is an
+ * idempotency guarantee and a unique index is only safe over values nobody
+ * types. Everything else identifies itself through `externalReference`, which
+ * is deliberately non-unique for exactly that reason.
+ */
+export const PROCESSOR_PAYMENT_METHODS = [
+  "credit_card",
+  "stripe",
+] as const satisfies readonly FinancialPaymentMethod[];
+
+export const isProcessorPaymentMethod = (method: string) =>
+  (PROCESSOR_PAYMENT_METHODS as readonly string[]).includes(method);
+
 export type CashPaymentMethod = (typeof CASH_PAYMENT_METHODS)[number];
 
 export const isCashPaymentMethod = (
@@ -445,6 +461,37 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
        * a webhook handler, a script, a backfill - remembering to normalise.
        */
       set: blankToUndefined,
+      /**
+       * ONLY A PROCESSOR MAY FILL THIS IN, AND THE INDEX IS WHY.
+       *
+       * The two reference fields are not interchangeable and their index
+       * rules are opposites: this one is `unique` because a processor id is
+       * machine-generated and globally distinct, while `externalReference` is
+       * NOT unique because two banks can issue the same cheque number. So a
+       * cheque number typed in here is the blank-string bug in another
+       * costume - a human-entered value landing in an index that treats a
+       * collision as a duplicate charge. The second cheque that happens to
+       * share a number with an earlier one is then rejected as money already
+       * recorded, which it is not.
+       *
+       * It also quietly breaks the thing the field exists for: the id stops
+       * meaning "this charge, at this processor", so a webhook replay can no
+       * longer be told apart from a new payment by looking at it.
+       *
+       * The guard lives on the model rather than in Zod for the same reason
+       * the `cheque` requirement does - the method is chosen PER PAYMENT LINE
+       * (one invoice can be settled part by card and part by store credit in
+       * a single `paySupplierInvoice` request), so the rule has to sit where
+       * it can see the method it belongs to.
+       */
+      validate: {
+        validator: function (this: any, id: string) {
+          if (!id) return true;
+          return isProcessorPaymentMethod(this.paymentMethod);
+        },
+        message:
+          "A processor transaction id belongs to a card or Stripe payment; `{VALUE}` was recorded against a method that issues no such id. A cheque number, bank reference or transfer confirmation code goes in `externalReference`.",
+      },
     },
     settlementFee: {
       type: Number,

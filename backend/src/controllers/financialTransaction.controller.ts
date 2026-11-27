@@ -674,6 +674,8 @@ export const receiveCreditNoteRefund = catchAsync(
  * Anything already settled stays settled: only the REMAINDER moves between the
  * two buckets.
  */
+
+//! Shouldn't we prevent the updating of a partially settled note? and i am not talkong about the notes that are partially settled by short closing an invoice. Look into it
 export const updateCreditNoteRefundMethod = catchAsync(
   async (req: Request, res: Response) => {
     const { noteId } = req.params;
@@ -1134,7 +1136,7 @@ const performReversal = async ({
           (balanceDelta.storeCredit ?? 0) +
           (after.storeCredit - before.storeCredit);
 
-        //! Clarification: If the pedningRefund property is confsuing you, look inside the noteContribution function used above.
+        //! Note: If the pendingRefund property is confsuing you, look inside the noteContribution function used above.
 
         balanceDelta.pendingRefunds =
           (balanceDelta.pendingRefunds ?? 0) +
