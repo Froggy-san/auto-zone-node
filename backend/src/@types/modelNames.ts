@@ -51,6 +51,7 @@ export const MODEL_NAMES = {
   CAR_MODELS: "CarModel",
   CAR_GENERATIONS: "CarGeneration",
   DEBIT_CREDIT_NOTE: "DebitCreditNote",
+  FINANCIAL_ACCOUNT: "FinancialAccount",
 } as const;
 
 export type ReferenceType = (typeof MODEL_NAMES)[keyof typeof MODEL_NAMES];

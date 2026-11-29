@@ -27,6 +27,7 @@ import supplierRouter from "./routes/supplier.routes";
 import supplierReturnRouter from "./routes/supplierReturn.routes";
 import stockAdjustmentRouter from "./routes/stockAdjustment.routes";
 import financialTransactionRouter from "./routes/financialTransaction.routes";
+import financialAccountRouter from "./routes/financialAccount.routes";
 import qs from "qs";
 
 const app = express();
@@ -98,6 +99,7 @@ app.use("/api/v1/suppliers", supplierRouter);
 app.use("/api/v1/supplierReturns", supplierReturnRouter);
 app.use("/api/v1/stockAdjustments", stockAdjustmentRouter);
 app.use("/api/v1/financialTransactions", financialTransactionRouter);
+app.use("/api/v1/financialAccounts", financialAccountRouter);
 // 2) HEALTH CHECK ROUTE
 app.get("/health", (req: Request, res: Response) => {
   res.status(200).json({

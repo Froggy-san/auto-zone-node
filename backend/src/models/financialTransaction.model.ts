@@ -1,5 +1,10 @@
-import mongoose, { Schema, Document } from "mongoose";
+import mongoose, { Schema, Document, Types } from "mongoose";
 import { MODEL_NAMES, ReferenceType } from "../@types/modelNames";
+import {
+  AccountClearingSource,
+  FinancialAccount,
+  FinancialAccountKind,
+} from "./financialAccount.model";
 
 /**
  * WHAT A FINANCIAL TRANSACTION IS
@@ -26,43 +31,46 @@ import { MODEL_NAMES, ReferenceType } from "../@types/modelNames";
  * PAID with one of the methods below.
  */
 /**
- * WHAT THESE VALUES MEAN, AND THE ONE AMBIGUITY TO KNOW ABOUT.
+ * THE TENDER: WHAT THE PAYER ACTUALLY HANDED OVER.
  *
- * `credit_card` and `stripe` are both card payments and are NOT
- * interchangeable - they are the two card CHANNELS, which differ in fees, in
- * who carries the loss on a fraudulent card, and in how the money reaches the
- * bank. Pinned down here because the names do not convey it, and a row
- * written under the wrong reading cannot be told from a right one later.
+ * Every value here names an INSTRUMENT, never a vendor and never a channel.
+ * That rule is the whole design, and it was learned the hard way: this list
+ * used to carry `credit_card` (an instrument) beside `stripe` (a company),
+ * which meant a card payment had two possible homes and the choice between
+ * them carried no information. Who MOVED the money is the account the row
+ * names (`account` -> `FinancialAccount`), where "Stripe balance" and "CIB
+ * current account" are documents an admin can add - so a new provider is
+ * DATA, not an enum value plus a new branch in every report.
  *
- * KNOWN LIMIT, recorded deliberately. This list conflates two independent
- * facts: the INSTRUMENT the customer paid with (cash / card / cheque /
- * transfer / store credit) and the CHANNEL it came through (in person, or
- * online via a named processor). `credit_card` names an instrument while
- * `stripe` names a vendor, which is the same shape of error as a single
- * status field trying to carry both paperwork and payment - see the three
- * statuses on `SupplierInvoice`. Two consequences: a chip insert processed by
- * Stripe Terminal is both values at once and has no home, and a second
- * gateway (Paymob, PayPal, a Fawry-style collection network) would extend
- * this into a list of vendors, each needing its own clearing rule.
+ * The test for admitting a value here: could the payer do this without
+ * knowing which company we bank with? Cash, a card, a wallet, a transfer and
+ * a cheque all pass. "Stripe" and "Paymob" fail, and that is why they are
+ * gone.
  *
- * Not fixed now because two channels do not justify a migration. If a third
- * arrives, the fix is a separate `processor` path beside an instrument-only
- * method, and the migration is mechanical precisely because the meaning is
- * written down here: `credit_card` -> `card_present` + `processor: terminal`,
- * `stripe` -> `card_online` + `processor: stripe`. What makes that expensive
- * is a year of rows written under two readings, not the rename.
+ * WHY THAT MATTERS MORE THAN IT LOOKS. A provider like Paymob fronts several
+ * genuinely different tenders at once - a card, a mobile wallet, a kiosk
+ * reference the customer pays CASH against, and an installment plan where a
+ * LENDER pays us and the customer owes them. One value named for the provider
+ * would collapse four counterparties, four fee rates and four settlement
+ * behaviours into one indistinguishable label.
  */
 export const FINANCIAL_PAYMENT_METHODS = [
+  // Physical notes over the counter, or handed to a supplier.
   "cash",
+  // Any card: chip, swipe, tap, online checkout, a payment link. The channel
+  // is not recorded because nothing here branches on it; what does differ -
+  // when it settles - follows the ACCOUNT it lands in.
+  "card",
+  // A digital/mobile wallet: Vodafone Cash, Orange Money, PayPal, Apple Pay.
+  // Not a card, even when a card funds it: the money reaches us from the
+  // wallet operator, so they are the counterparty and their balance or
+  // payout is what reconciles.
+  "wallet",
+  // A push between bank accounts - a transfer, an instant payment, a deposit.
   "bank_transfer",
-  // CARD PRESENT: chip or swipe on the shop's own terminal. Cleared BY HAND
-  // from the bank deposit - the acquirer batches a day's takings into one
-  // transfer, so one deposit covers many rows.
-  "credit_card",
+  // A written instrument, and the only tender whose own uncertainty outlives
+  // the handover: it can bounce. See `clearingStatus`.
   "cheque",
-  // CARD NOT PRESENT: online, or a payment link, through Stripe. Will be
-  // cleared by webhook when that lands; see deriveClearingStatus.
-  "stripe",
   "supplier_credit", // Spending store credit (a SupplierReturn or credit DebitCreditNote)
   "write_off", // Small balance forgiven to close a document (accounting only)
 ] as const;
@@ -72,10 +80,10 @@ export type FinancialPaymentMethod = (typeof FINANCIAL_PAYMENT_METHODS)[number];
 /** Methods where money actually changes hands. Use these for any cash report. */
 export const CASH_PAYMENT_METHODS = [
   "cash",
+  "card",
+  "wallet",
   "bank_transfer",
-  "credit_card",
   "cheque",
-  "stripe",
 ] as const satisfies readonly FinancialPaymentMethod[];
 
 /** Methods that settle a document without moving money. */
@@ -85,24 +93,21 @@ export const NON_CASH_PAYMENT_METHODS = [
 ] as const satisfies readonly FinancialPaymentMethod[];
 
 /**
- * Methods where a MACHINE issues an id for the payment - a card terminal or a
- * payment processor. These are the only methods that may carry a
+ * Tenders where a MACHINE issues an id for the payment - a card terminal, a
+ * gateway, a wallet operator. These are the only methods that may carry a
  * `processorTransactionId`, because that field's unique index is an
  * idempotency guarantee and a unique index is only safe over values nobody
  * types. Everything else identifies itself through `externalReference`, which
  * is deliberately non-unique for exactly that reason.
  *
- * DOUBLES AS "ALL CARD TAKINGS", and use it for that rather than listing the
- * values again. The two card channels are separate methods, so any report
- * asking what came in on cards has to cover both - and a rule spread over two
- * literals in two files is one somebody half-remembers, which is why
- * `clearedCashFilter()` is also exported as a single object. The two lists
- * coincide today because every machine-issued id here belongs to a card; if a
- * non-card processor is ever added, split them rather than widening this one.
+ * Keyed on the TENDER rather than on the account's kind, because the id comes
+ * from whoever authorised the payment, not from where the money came to rest:
+ * a card swiped on a bank terminal deposits straight into a `bank` account
+ * and still has a slip with a transaction id on it.
  */
 export const PROCESSOR_PAYMENT_METHODS = [
-  "credit_card",
-  "stripe",
+  "card",
+  "wallet",
 ] as const satisfies readonly FinancialPaymentMethod[];
 
 export const isProcessorPaymentMethod = (method: string) =>
@@ -138,31 +143,55 @@ export const CLEARING_STATUSES = [
 export type ClearingStatus = (typeof CLEARING_STATUSES)[number];
 
 /**
- * THE DEFAULT A NEW ROW GETS, derived from the payment method - never taken
- * from the client, for the same reason `StockAdjustment.adjustmentType` is
- * derived: the data already says it.
+ * THE DEFAULT A NEW ROW GETS, derived from the TENDER and the ACCOUNT - never
+ * taken from the client, for the same reason `StockAdjustment.adjustmentType`
+ * is derived: the data already says it.
  *
- * Only `cheque` starts `pending`, because it is the one method where the gap
- * between recording and settling is both systematic and visible to the admin:
- * they write it, hand it over, and the bank moves days later or returns it.
+ * IT TAKES BOTH, because neither alone can answer the question. The question
+ * is "who will tell us this money arrived?", and:
  *
- * CARDS AND STRIPE ARE A KNOWN, DELIBERATE COMPROMISE. They genuinely are not
- * settled when recorded - a charge is captured now and paid out on a rolling
- * schedule, and can be clawed back by a dispute for months - so `pending`
- * would be the honest value. But nothing can currently move them OFF pending:
- * that needs the Stripe webhooks (`payout.paid`,
- * `charge.dispute.created`), because a payout is not something an admin reads
- * off a slip. Marking them pending today would make every card payment
- * invisible to cash reports for ever, which is a worse error than the payout
- * lag. When Stripe lands, this function is where they move to `pending`.
+ *   - A CHEQUE is `pending` whatever account it is drawn on, because there
+ *     the INSTRUMENT carries the uncertainty: it is in someone else's hands,
+ *     cashable, and it can be returned. The account has no say.
+ *   - A CARD is `pending` or settled depending entirely on WHERE IT LANDS.
+ *     Swiped on a bank terminal, the acquirer batches the day and deposits to
+ *     the bank - a person ticks that off a statement (`manual`). Taken
+ *     through Stripe or Paymob, their webhook will say so (`webhook`). Same
+ *     tender, same card, different answer.
+ *   - CASH and a BANK TRANSFER are settled on arrival, the latter because of
+ *     HOW it is recorded rather than how fast banks are: the admin types it
+ *     in after seeing it on the statement, so it had already settled before
+ *     a row existed.
  *
- * A bank transfer is `cleared` because of HOW it is recorded rather than how
- * fast banks are: the admin types it in after seeing it on the statement, so
- * it has already settled by the time a row exists.
+ * This is why `clearingSource` lives on `FinancialAccount`: adding Paymob is
+ * then INSERTING A DOCUMENT, not editing this function and redeploying. The
+ * old implementation branched on `method === "stripe"`, which is exactly the
+ * shape that does not survive a second provider.
+ *
+ * WHAT IS STILL A COMPROMISE, NAMED RATHER THAN HIDDEN. An account whose
+ * `clearingSource` is `webhook` gets `pending` here, which is honest - and
+ * nothing can currently move it off, because no webhook handler exists yet.
+ * Until one does, seed those providers' accounts as `manual` so an admin can
+ * clear them from the payout, or their takings are invisible to every cash
+ * report for ever. `manual` is the safe setting; `webhook` is the promise
+ * that something will arrive to honour it.
  */
-export const deriveClearingStatus = (method: string): ClearingStatus => {
+export const deriveClearingStatus = (
+  method: string,
+  accountClearingSource?: AccountClearingSource,
+): ClearingStatus => {
+  // No bank, no till, no provider was involved, so there is nothing to clear.
   if (!isCashPaymentMethod(method)) return "not_applicable";
-  return method === "cheque" ? "pending" : "cleared";
+
+  // The instrument's own uncertainty outranks the account's.
+  if (method === "cheque") return "pending";
+
+  // Unknown account (a row written before the account was required, or a
+  // caller that did not populate it) falls back to the old behaviour rather
+  // than guessing `pending`, which would hide the money.
+  if (!accountClearingSource) return "cleared";
+
+  return accountClearingSource === "immediate" ? "cleared" : "pending";
 };
 
 /**
@@ -289,6 +318,17 @@ export interface IFinancialTransaction extends Document {
    * `clearedCashFilter()`; the outstanding-cheques report is the `pending`
    * rows.
    */
+  /**
+   * WHERE THE MONEY LANDED - the till, a bank account, a provider's balance.
+   * See `FinancialAccount`; this is the half of "can someone holding the
+   * statement find this row?" that says WHICH STATEMENT.
+   *
+   * Required wherever cash moved and ABSENT on `supplier_credit` /
+   * `write_off`, the same shape as `clearingStatus: "not_applicable"`: no
+   * money rested anywhere, so naming an account would be a claim that
+   * something arrived there.
+   */
+  account?: Types.ObjectId;
   clearingStatus: ClearingStatus;
   /**
    * WHEN IT CLEARED, and only that - a failed row never gets a date here.
@@ -375,14 +415,15 @@ export interface IFinancialTransaction extends Document {
  *
  * Two things are DELIBERATELY not modelled yet:
  *
- *  - CLEARING. A cheque is recorded when it is written and is not money until
- *    it clears, and it can bounce. `CASH_PAYMENT_METHODS` is what a cash
- *    report sums, so an uncleared cheque overstates cash on hand from the
- *    moment it is typed - the same error as booking a receivable before the
- *    counterparty accepts it (see `pendingSupplierRefunds`). Fixing it needs a
- *    clearing status, an endpoint to mark it cleared or bounced, and an
- *    "outstanding cheques" report; design that when the garage actually takes
- *    cheques.
+ *  - THE PROVIDER'S OWN OBJECTS. A Stripe or Paymob charge, intent, payout and
+ *    webhook event log belong in their own collection, with the ledger row
+ *    merely naming the charge. The reconciliation key, the fee, the account
+ *    and clearing did not need those decisions, which is why they landed
+ *    first. Note that for a provider the match is really row -> PAYOUT ->
+ *    statement: many charges settle as one bank deposit on a later date, a
+ *    grouping that neither `clearingStatus` nor a single `account` can
+ *    express by itself. The `account` field points at where that goes - a
+ *    payout is a movement between two `FinancialAccount`s.
  *  - THE FEE AS A COST. `settlementFee` is captured so the net is derivable,
  *    but it is not yet booked as an expense of its own, because that is a P&L
  *    journal entry and this table is a settlement log, not a general ledger.
@@ -417,6 +458,36 @@ const financialTransactionSchema = new Schema<IFinancialTransaction>(
       type: String,
       enum: Object.values(FINANCIAL_PAYMENT_METHODS),
       required: true,
+    },
+    /**
+     * THE ACCOUNT THE MONEY RESTED IN. Required exactly where cash moved, by
+     * the same conditional-required pattern as `externalReference` on a
+     * cheque - and for the same reason it sits on the model rather than in
+     * Zod: the method is chosen PER PAYMENT LINE, so one invoice settled
+     * part by cheque and part by store credit has one line that needs an
+     * account and one that must not have one.
+     *
+     * A row with no account is UNATTRIBUTABLE: it carries an amount and a
+     * method and cannot be matched against anything in the outside world,
+     * which defeats every other field in the settlement detail. That is why
+     * this is required rather than optional-and-usually-filled.
+     */
+    account: {
+      type: Schema.Types.ObjectId,
+      ref: MODEL_NAMES.FINANCIAL_ACCOUNT,
+      required: function (this: IFinancialTransaction) {
+        return isCashPaymentMethod(this.paymentMethod);
+      },
+      validate: {
+        validator: function (this: any, value: unknown) {
+          // Present on a method where nothing moved is the error worth
+          // catching: it claims money arrived somewhere when none did.
+          if (!value) return true;
+          return isCashPaymentMethod(this.paymentMethod);
+        },
+        message:
+          "Store credit and write-offs move no money, so no account can have received it - leave `account` off those payment lines.",
+      },
     },
     referenceType: {
       type: String,
@@ -611,6 +682,41 @@ export const INBOUND_TRANSACTION_TYPES: readonly TransactionType[] = [
 ];
 
 /**
+ * WHICH TENDERS MAY LAND IN WHICH KIND OF ACCOUNT.
+ *
+ * This is the pairing that makes the account meaningful rather than
+ * decorative. You cannot hand physical notes to a payment provider, a cheque
+ * cannot be dropped into a till, and a Stripe charge does not appear in the
+ * bank until Stripe pays out - so a row claiming any of those is describing
+ * something that did not happen, and it would reconcile against nothing.
+ *
+ * Read as "where can this tender come to rest":
+ *
+ *   cash           -> the till. (A deposit at the branch is a separate
+ *                     movement between two accounts, not this payment.)
+ *   cheque         -> a bank account. It is drawn on one and presented to one.
+ *   bank_transfer  -> a bank account, by definition.
+ *   card / wallet  -> either: an acquirer deposits straight to the bank,
+ *                     while Stripe, Paymob or a wallet operator holds the
+ *                     money in their own balance first.
+ */
+export const ACCOUNT_KINDS_BY_TENDER: Record<
+  string,
+  readonly FinancialAccountKind[]
+> = {
+  cash: ["cash_drawer"],
+  cheque: ["bank"],
+  bank_transfer: ["bank"],
+  card: ["bank", "processor_balance"],
+  wallet: ["bank", "processor_balance"],
+};
+
+export const accountKindFitsTender = (
+  method: string,
+  kind: FinancialAccountKind,
+) => (ACCOUNT_KINDS_BY_TENDER[method] ?? []).includes(kind);
+
+/**
  * THE ONE PLACE THE FORMULA LIVES. `amount` settles the document; this is what
  * the bank shows. A 1,000 service paid by card with a 29 fee settles the ticket
  * for 1,000 and deposits 971. A 1,000 supplier invoice paid by wire with a 5
@@ -640,7 +746,7 @@ export const computeNetCashAmount = (row: {
  * so it also covers the two `insertMany` paths in the controller, which
  * validate each document but run no save middleware.
  */
-financialTransactionSchema.pre("validate", function () {
+financialTransactionSchema.pre("validate", async function () {
   this.netCashAmount = computeNetCashAmount(this);
 
   /**
@@ -652,7 +758,29 @@ financialTransactionSchema.pre("validate", function () {
    * without this hook stamping their work back to the default.
    */
   if (!this.clearingStatus) {
-    this.clearingStatus = deriveClearingStatus(this.paymentMethod);
+    /**
+     * THE ACCOUNT IS LOADED HERE RATHER THAN PASSED IN, and that is a
+     * deliberate trade. Reading `clearingSource` needs the account document,
+     * which this hook does not have - so either every controller path
+     * resolves it and sets the status itself, or the hook fetches it. The
+     * first spreads one rule across a dozen call sites, which is how
+     * `clearedCashFilter()` came to be exported as a single object; so the
+     * hook pays for one small indexed read per ledger row instead. Session
+     * aware via `this.$session()`, the same pattern the numbering hooks use,
+     * or the read would fall outside the transaction it belongs to.
+     *
+     * A cheque short-circuits before the read: its answer cannot depend on
+     * the account, so there is no reason to pay for one.
+     */
+    let source: AccountClearingSource | undefined;
+    if (this.account && this.paymentMethod !== "cheque") {
+      const account = await FinancialAccount.findById(this.account)
+        .select("clearingSource")
+        .session(this.$session() ?? null)
+        .lean();
+      source = account?.clearingSource;
+    }
+    this.clearingStatus = deriveClearingStatus(this.paymentMethod, source);
   }
 });
 

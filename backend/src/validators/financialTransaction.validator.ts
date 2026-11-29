@@ -109,6 +109,22 @@ const settlementDetailFields = {
   settlementFee: z.coerce.number().min(0).optional(),
   /** When the money moved. Defaults to now. See `valueDate` above. */
   transactionDate: valueDate,
+  /**
+   * WHICH ACCOUNT RECEIVED OR PAID THE MONEY - the till, a bank account, a
+   * provider's balance. See `FinancialAccount`.
+   *
+   * Optional HERE and required by the MODEL wherever cash moved, the same
+   * division as `externalReference` on a cheque and for the same reason: the
+   * payment method is chosen per line, so one `paySupplierInvoice` request
+   * can carry a cheque line that needs an account and a store-credit line
+   * that must not have one. Zod can only see the shape; the model can see
+   * the method it belongs to.
+   *
+   * That the account EXISTS, is active, and is a kind this tender can
+   * actually land in are all controller checks, because they need the
+   * account document - the same reasoning as `assertQuantityFitsUnit`.
+   */
+  account: objectIdSchema.optional(),
 };
 
 export const supplierPaymentSchema = z.object({

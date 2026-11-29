@@ -27,15 +27,26 @@ export const SUPPLIER_RETURN_REASONS = [
 export const SUPPLIER_REFUND_METHODS = [
   "cash",
   "bank_transfer",
+  "card",
+  "wallet",
   "supplier_credit",
-  "stripe",
 ] as const satisfies readonly FinancialPaymentMethod[];
 
-/** Refund methods where the supplier actually pays money back. */
+/**
+ * Refund methods where the supplier actually pays money back.
+ *
+ * `cheque` is deliberately absent, and this is not an oversight: a refund
+ * arrives from the SUPPLIER, and a cheque they send us is an instrument we
+ * then have to bank and wait on. Accepting one here would need the same
+ * clearing treatment as a cheque we write, with the uncertainty pointing the
+ * other way - so it is left out until that is wanted, rather than recorded as
+ * if the money were already ours.
+ */
 export const CASH_REFUND_METHODS = [
   "cash",
   "bank_transfer",
-  "stripe",
+  "card",
+  "wallet",
 ] as const satisfies readonly (typeof SUPPLIER_REFUND_METHODS)[number][];
 
 export const SUPPLIER_RETURN_STATUSES = [

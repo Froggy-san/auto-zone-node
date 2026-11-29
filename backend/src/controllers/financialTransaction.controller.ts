@@ -26,11 +26,14 @@ import { catchAsync } from "../utils/catchAsync";
 import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { SupplierReturn } from "../models/supplierReturn.model";
 import {
+  accountKindFitsTender,
+  ACCOUNT_KINDS_BY_TENDER,
   FinancialTransaction,
   IFinancialTransaction,
   isCashPaymentMethod,
   TransactionType,
 } from "../models/financialTransaction.model";
+import { FinancialAccount } from "../models/financialAccount.model";
 import { MODEL_NAMES } from "../@types/modelNames";
 import { SupplierInvoice } from "../models/supplierInvoice.model";
 import { determinePaymentStatus } from "./supplierInvoice.controller";
@@ -65,6 +68,82 @@ const round2 = (n: number) => formatNumberToFixed(n || 0, 2);
 // Read-only views of the ledger. Rows are never edited or deleted, so there is
 // deliberately no update/delete here — corrections go through
 // reverseFinancialTransaction.
+/**
+ * THE ACCOUNT CHECK, run once per payment line before anything is written.
+ *
+ * Three questions the payload cannot answer by itself, which is why this is a
+ * controller check and not a Zod one - the same division `assertQuantityFitsUnit`
+ * draws:
+ *
+ *  1. DOES IT EXIST. An id that resolves to nothing would store a dangling
+ *     ref and produce a row that populates to null - unattributable, which is
+ *     the one thing the field exists to prevent.
+ *  2. IS IT STILL ACTIVE. A closed bank account or a retired till cannot
+ *     receive money today. Closed accounts are kept (their history must
+ *     survive, like an archived `Product`), so being listed is not the same
+ *     as being usable.
+ *  3. CAN THIS TENDER LAND THERE. Physical notes cannot go to a provider, a
+ *     cheque cannot go into a till. See `ACCOUNT_KINDS_BY_TENDER`.
+ *
+ * The refusals name the account and the tender, because "invalid account" in
+ * front of an admin who picked it from a dropdown is unactionable.
+ *
+ * Returns nothing: the model stores the id, and `clearingStatus` is derived
+ * from the account by the model's own hook rather than here, so that a row
+ * written by a script or a future webhook gets the same treatment.
+ */
+const assertAccountAcceptsTender = async (
+  accountId: Types.ObjectId | string | undefined,
+  paymentMethod: string | undefined,
+  session: ClientSession,
+) => {
+  /**
+   * No method at all reaches here when a document that should carry one does
+   * not - a credit note whose `refundMethod` was never set, say. The model
+   * would reject the row a moment later for a missing required field, which
+   * is a 500-shaped answer to a 400-shaped problem, so say it plainly.
+   */
+  if (!paymentMethod) {
+    throw new AppError(
+      "No payment method was given, and the document being settled does not record one either. Send `refundMethod` or `paymentMethod`.",
+      400,
+    );
+  }
+
+  // Store credit and write-offs move no money. The model refuses an account
+  // on those, so there is nothing to look up.
+  if (!isCashPaymentMethod(paymentMethod)) return;
+
+  if (!accountId) {
+    throw new AppError(
+      `A ${paymentMethod} payment has to say which account the money went to or came from. Send \`account\`.`,
+      400,
+    );
+  }
+
+  const account = await FinancialAccount.findById(accountId)
+    .select("name kind isActive")
+    .session(session)
+    .lean();
+
+  if (!account) throw new AppError("That financial account was not found", 404);
+
+  if (!account.isActive) {
+    throw new AppError(
+      `The account "${account.name}" is closed, so money cannot be recorded against it. Pick an active account, or reopen that one.`,
+      400,
+    );
+  }
+
+  if (!accountKindFitsTender(paymentMethod, account.kind)) {
+    const allowed = (ACCOUNT_KINDS_BY_TENDER[paymentMethod] ?? []).join(" or ");
+    throw new AppError(
+      `A ${paymentMethod} payment cannot land in "${account.name}", which is a ${account.kind} account. It needs ${allowed ? `a ${allowed} account` : "a different kind of account"}.`,
+      400,
+    );
+  }
+};
+
 export const getAllFinancialTransactions = getAll(FinancialTransaction);
 export const getFinancialTransaction = getOne(FinancialTransaction);
 
@@ -92,6 +171,7 @@ export const receiveSupplierRefund = catchAsync(
       notes,
       externalReference,
       processorTransactionId,
+      account,
       settlementFee,
       transactionDate,
     }: ReceiveSupplierRefundInput = req.body;
@@ -137,6 +217,7 @@ export const receiveSupplierRefund = catchAsync(
       // The return says how the supplier AGREED to refund; the body may say
       // how the money actually ARRIVED (e.g. agreed cash, paid by bank).
       const actualMethod = refundMethod ?? supplierReturn.refundMethod;
+      await assertAccountAcceptsTender(account, actualMethod, session);
 
       // 3. Log to the ledger. "refund_in", not "income": this reverses a
       //    purchase, so it must not inflate revenue.
@@ -153,6 +234,7 @@ export const receiveSupplierRefund = catchAsync(
             recordedBy: user._id,
             externalReference,
             processorTransactionId,
+            account,
             settlementFee,
             transactionDate,
           },
@@ -242,6 +324,19 @@ export const paySupplierInvoice = catchAsync(
         );
       }
 
+      /**
+       * PER LINE, because the method is per line. An invoice settled part by
+       * cheque out of the current account and part by card into a provider's
+       * balance is one request and two accounts, and each pairing has to hold
+       * on its own. Checked BEFORE anything is written, so a bad account on
+       * the third line does not leave the first two to be rolled back - which
+       * the transaction would handle, but a refusal that arrives after the
+       * work is a refusal that cost something.
+       */
+      for (const line of lines) {
+        await assertAccountAcceptsTender(line.account, line.paymentMethod, session);
+      }
+
       // Snapshot what this invoice owes BEFORE paying (see supplierBalance.service).
       const unpaidBefore = invoiceUnpaidContribution(invoice);
 
@@ -289,6 +384,9 @@ export const paySupplierInvoice = catchAsync(
           notes: p.notes,
           externalReference: p.externalReference,
           processorTransactionId: p.processorTransactionId,
+          // Per line too: a cheque out of the current account and a transfer
+          // out of another are one payment request and two accounts.
+          account: p.account,
           settlementFee: p.settlementFee,
           transactionDate: p.transactionDate,
         }));
@@ -352,6 +450,7 @@ export const addServicePayment = catchAsync(
       notes,
       externalReference,
       processorTransactionId,
+      account,
       settlementFee,
       transactionDate,
     } = req.body;
@@ -390,6 +489,8 @@ export const addServicePayment = catchAsync(
         );
       }
 
+      await assertAccountAcceptsTender(account, paymentMethod, session);
+
       // 3. Create the Financial Ledger Entry (Money IN)
       const [transaction] = await FinancialTransaction.create(
         [
@@ -404,6 +505,7 @@ export const addServicePayment = catchAsync(
             recordedBy: user._id,
             externalReference,
             processorTransactionId,
+            account,
             settlementFee,
             transactionDate,
           },
@@ -449,6 +551,7 @@ export const issueServiceRefund = catchAsync(
       notes,
       externalReference,
       processorTransactionId,
+      account,
       settlementFee,
       transactionDate,
     } = req.body;
@@ -479,6 +582,8 @@ export const issueServiceRefund = catchAsync(
         );
       }
 
+      await assertAccountAcceptsTender(account, paymentMethod, session);
+
       // 3. Create the Financial Ledger Entry. "refund_out", not "expense":
       //    this reverses a sale, it isn't a cost of running the garage.
       const [transaction] = await FinancialTransaction.create(
@@ -494,6 +599,7 @@ export const issueServiceRefund = catchAsync(
             recordedBy: user._id,
             externalReference,
             processorTransactionId,
+            account,
             settlementFee,
             transactionDate,
           },
@@ -560,6 +666,7 @@ export const receiveCreditNoteRefund = catchAsync(
       notes,
       externalReference,
       processorTransactionId,
+      account,
       settlementFee,
       transactionDate,
     }: ReceiveCreditNoteRefundInput = req.body;
@@ -603,6 +710,7 @@ export const receiveCreditNoteRefund = catchAsync(
       // The note says how the refund was agreed; the body may say how the
       // money actually arrived (agreed cash, paid by bank transfer).
       const actualMethod = refundMethod ?? note.refundMethod;
+      await assertAccountAcceptsTender(account, actualMethod, session);
 
       // Real money in, reversing part of a purchase: refund_in, never income.
       const [transaction] = await FinancialTransaction.create(
@@ -618,6 +726,7 @@ export const receiveCreditNoteRefund = catchAsync(
             recordedBy: user._id,
             externalReference,
             processorTransactionId,
+            account,
             settlementFee,
             transactionDate,
           },
@@ -774,6 +883,7 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
     notes,
     externalReference,
     processorTransactionId,
+    account,
     settlementFee,
     transactionDate,
   }: PayDebitNoteInput = req.body;
@@ -817,6 +927,12 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
         ? await allocateSupplierStoreCredit(note.supplier, payment, session)
         : [];
 
+    // Only the cash branch below names an account; a credit draw settles the
+    // note without any money resting anywhere.
+    if (allocations.length === 0) {
+      await assertAccountAcceptsTender(account, paymentMethod, session);
+    }
+
     note.amountSettled = round2((note.amountSettled || 0) + payment);
     await note.save({ session });
 
@@ -849,6 +965,7 @@ export const payDebitNote = catchAsync(async (req: Request, res: Response) => {
               // settle the note without touching a bank account.
               externalReference,
               processorTransactionId,
+              account,
               settlementFee,
               transactionDate,
             },
@@ -1293,6 +1410,19 @@ const performReversal = async ({
              * is its own charge with its own id, recorded as its own row.
              */
             externalReference: original.externalReference,
+            /**
+             * THE MIRROR LANDS IN THE SAME ACCOUNT, and unlike the processor
+             * id this one is copied without hesitation: money comes back the
+             * way it went out. A cheque drawn on the current account bounces
+             * back into that account; a card refund goes back through the
+             * provider that took it. Taking an account from the caller here
+             * would let a reversal claim the money returned somewhere the
+             * original payment never touched, which is precisely the
+             * unreconcilable row this field exists to prevent - and a
+             * `supplier_credit` or `write_off` original carries no account,
+             * so the mirror correctly carries none either.
+             */
+            account: original.account,
             description: describe
               ? describe(original, amount)
               : `Reversal of ${original.transactionType} ${amount} recorded on ${original.transactionDate.toISOString().slice(0, 10)}.`,
