@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Schema, Document } from "mongoose";
 
 export interface ICounter {
@@ -10,4 +11,4 @@ const counterSchema = new Schema<ICounter>({
   seq: { type: Number, default: 0 },
 });
 
-export const Counter = mongoose.model<ICounter>("Counter", counterSchema);
+export const Counter = mongoose.model<ICounter>(MODEL_NAMES.COUNTER, counterSchema);

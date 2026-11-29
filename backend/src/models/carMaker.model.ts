@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import { Document, model, Schema } from "mongoose";
 
 interface ICarMaker extends Document {
@@ -34,8 +35,8 @@ export const carMakerSchema = new Schema(
 );
 
 carMakerSchema.virtual("carModels", {
-  ref: "CarModel",
+  ref: MODEL_NAMES.CAR_MODELS,
   localField: "_id",
   foreignField: "carMaker",
 });
-export const CarMaker = model<ICarMaker>("CarMaker", carMakerSchema);
+export const CarMaker = model<ICarMaker>(MODEL_NAMES.CAR_MAKERS, carMakerSchema);

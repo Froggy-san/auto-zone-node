@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Document, model, Schema } from "mongoose";
 
 interface ICarModel extends Document {
@@ -27,7 +28,7 @@ export const carModelSchema = new Schema(
     },
     carMaker: {
       type: mongoose.Types.ObjectId,
-      ref: "CarMaker",
+      ref: MODEL_NAMES.CAR_MAKERS,
     },
   },
   {
@@ -37,7 +38,7 @@ export const carModelSchema = new Schema(
   },
 );
 carModelSchema.virtual("generations", {
-  ref: "CarGeneration",
+  ref: MODEL_NAMES.CAR_GENERATIONS,
   localField: "_id",
   foreignField: "carModel",
 });
@@ -47,4 +48,4 @@ carModelSchema.virtual("generations", {
 //   localField: "carMaker",
 //   foreignField: "_id",
 // });
-export const Model = model<ICarModel>("CarModel", carModelSchema);
+export const Model = model<ICarModel>(MODEL_NAMES.CAR_MODELS, carModelSchema);

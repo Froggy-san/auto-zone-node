@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import { Request, Response, NextFunction } from "express";
 import { Product } from "../models/product.model";
 import { catchAsync } from "../utils/catchAsync";
@@ -464,12 +465,12 @@ export const createProduct = catchAsync(
 export const getProduct = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
     const product = await Product.findById(req.params.id).populate([
-      { path: "category", model: "Category" },
-      { path: "productType", model: "ProductType" },
-      { path: "productBrand", model: "ProductBrand" },
-      { path: "carMaker", model: "CarMaker" },
-      { path: "carModel", model: "CarModel" },
-      { path: "generations", model: "CarGeneration" },
+      { path: "category", model: MODEL_NAMES.CATEGORIES },
+      { path: "productType", model: MODEL_NAMES.PRODUCT_TYPES },
+      { path: "productBrand", model: MODEL_NAMES.PRODUCT_BRANDS },
+      { path: "carMaker", model: MODEL_NAMES.CAR_MAKERS },
+      { path: "carModel", model: MODEL_NAMES.CAR_MODELS },
+      { path: "generations", model: MODEL_NAMES.CAR_GENERATIONS },
     ]);
     if (!product) {
       return next(new AppError("No product found with that ID", 404));

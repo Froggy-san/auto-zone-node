@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Document, model, Schema } from "mongoose";
 
 interface IProductType extends Document {
@@ -19,7 +20,7 @@ const productTypeSchema = new Schema(
     },
     category: {
       type: mongoose.Types.ObjectId,
-      ref: "Category",
+      ref: MODEL_NAMES.CATEGORIES,
     },
     image: {
       type: String,

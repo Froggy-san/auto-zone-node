@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import { Schema, Document, model } from "mongoose";
 
 interface ICategory extends Document {
@@ -37,4 +38,4 @@ categorySchema.pre("find", function (next) {
   this.populate("productTypes");
   
 });
-export const Category = model<ICategory>("Category", categorySchema);
+export const Category = model<ICategory>(MODEL_NAMES.CATEGORIES, categorySchema);

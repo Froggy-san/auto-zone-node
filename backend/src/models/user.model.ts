@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Document, Query, Schema, model } from "mongoose";
 import { Provider, Role } from "../@types";
 import { NextFunction } from "express";
@@ -104,7 +105,7 @@ export const userSchema = new Schema<IUser>(
 );
 
 userSchema.virtual("cars", {
-  ref: "Car",
+  ref: MODEL_NAMES.CARS,
   foreignField: "user",
   localField: "_id",
 });
@@ -172,4 +173,4 @@ userSchema.methods.createPasswordResetToken = function () {
   return token;
 };
 
-export const User = model<IUser>("User", userSchema);
+export const User = model<IUser>(MODEL_NAMES.USERS, userSchema);

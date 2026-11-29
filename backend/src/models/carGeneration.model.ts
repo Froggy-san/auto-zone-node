@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Document, model, Schema } from "mongoose";
 
 interface ICarGeneration extends Document {
@@ -27,7 +28,7 @@ export const carGenerationSchema = new Schema(
     },
     carModel: {
       type: mongoose.Types.ObjectId,
-      ref: "CarModel",
+      ref: MODEL_NAMES.CAR_MODELS,
     },
   },
   {

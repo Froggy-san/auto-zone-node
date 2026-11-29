@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import multer from "multer";
 import { AppError } from "../utils/appError";
 import { NextFunction, Request, Response } from "express";
@@ -177,11 +178,11 @@ export const getCars = getAll(Car, [
     select: "name image",
     populate: {
       path: "carModel",
-      model: "CarModel",
+      model: MODEL_NAMES.CAR_MODELS,
       select: "name image",
       populate: {
         path: "carMaker",
-        model: "CarMaker",
+        model: MODEL_NAMES.CAR_MAKERS,
         select: "name logo",
       },
     },
@@ -198,13 +199,13 @@ export const getCarAndRelated = catchAsync(
 
     const generationPopOpts = {
       path: "carGeneration",
-      model: "CarGeneration",
+      model: MODEL_NAMES.CAR_GENERATIONS,
       populate: {
         path: "carModel",
-        model: "CarModel",
+        model: MODEL_NAMES.CAR_MODELS,
         populate: {
           path: "carMaker",
-          model: "CarMaker",
+          model: MODEL_NAMES.CAR_MAKERS,
         },
       },
     };
@@ -230,15 +231,15 @@ export const getCarAndRelated = catchAsync(
       user: car.user,
     }).populate({
       path: "carGeneration",
-      model: "CarGeneration",
+      model: MODEL_NAMES.CAR_GENERATIONS,
       select: "name image",
       populate: {
         path: "carModel",
-        model: "CarModel",
+        model: MODEL_NAMES.CAR_MODELS,
         select: "name image",
         populate: {
           path: "carMaker",
-          model: "CarMaker",
+          model: MODEL_NAMES.CAR_MAKERS,
           select: "logo name",
         },
       },

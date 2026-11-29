@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { model, Schema } from "mongoose";
 import { SERVICE_STATUS_DONE_ID } from "../constants";
 import { Counter } from "./counter.model";
@@ -46,18 +47,18 @@ const ServiceSchema = new Schema<IService>(
     },
     user: {
       type: mongoose.Types.ObjectId,
-      ref: "User",
+      ref: MODEL_NAMES.USERS,
       required: true,
     },
 
     car: {
       type: mongoose.Types.ObjectId,
-      ref: "Car",
+      ref: MODEL_NAMES.CARS,
       required: true,
     },
     serviceStatus: {
       type: mongoose.Types.ObjectId,
-      ref: "ServiceStatus",
+      ref: MODEL_NAMES.SERVICE_STATUSES,
       required: true,
     },
     odometer: {
@@ -67,7 +68,7 @@ const ServiceSchema = new Schema<IService>(
     technician: [
       {
         type: mongoose.Schema.Types.ObjectId,
-        ref: "User", // 👈 Make sure this matches your exact Model name string!
+        ref: MODEL_NAMES.USERS, // 👈 Make sure this matches your exact Model name string!
       },
     ],
     subTotal: {
@@ -132,13 +133,13 @@ const ServiceSchema = new Schema<IService>(
 );
 
 ServiceSchema.virtual("serviceFees", {
-  ref: "ServiceFee",
+  ref: MODEL_NAMES.SERVICE_FEES,
   foreignField: "service",
   localField: "_id",
 });
 
 ServiceSchema.virtual("productsSold", {
-  ref: "ProductSold",
+  ref: MODEL_NAMES.PRODUCT_SOLD,
   foreignField: "service",
   localField: "_id",
 });
@@ -188,4 +189,4 @@ ServiceSchema.pre("validate", async function () {
 //   }
 // });
 
-export const Service = model<IService>("Service", ServiceSchema);
+export const Service = model<IService>(MODEL_NAMES.SERVICES, ServiceSchema);

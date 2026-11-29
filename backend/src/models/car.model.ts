@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Schema, model, Document, Query } from "mongoose";
 import { CarImage } from "../@types/cars";
 import { IUser } from "./user.model";
@@ -68,12 +69,12 @@ const carSchema = new Schema<ICar>(
     },
     user: {
       type: Schema.Types.ObjectId,
-      ref: "User",
+      ref: MODEL_NAMES.USERS,
       required: [true, "A car must belong to a client"],
     },
     carGeneration: {
       type: Schema.Types.ObjectId,
-      ref: "CarGeneration",
+      ref: MODEL_NAMES.CAR_GENERATIONS,
       required: [true, "A car must have a specific generation/model"],
     },
     mainImageName: {
@@ -113,4 +114,4 @@ const carSchema = new Schema<ICar>(
 //   ]);
 // });
 
-export const Car = model<ICar>("Car", carSchema);
+export const Car = model<ICar>(MODEL_NAMES.CARS, carSchema);

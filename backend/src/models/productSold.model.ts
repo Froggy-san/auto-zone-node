@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Document, model, Schema } from "mongoose";
 
 export interface IProductSold extends Document {
@@ -22,13 +23,13 @@ const ProductSoldSchema = new Schema<IProductSold>(
   {
     service: {
       type: mongoose.Types.ObjectId,
-      ref: "Service",
+      ref: MODEL_NAMES.SERVICES,
       required: true,
     },
 
     product: {
       type: mongoose.Types.ObjectId,
-      ref: "Product",
+      ref: MODEL_NAMES.PRODUCT,
       required: true,
     },
     unitCostAtSale: {

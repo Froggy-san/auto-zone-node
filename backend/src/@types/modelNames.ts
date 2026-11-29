@@ -52,6 +52,9 @@ export const MODEL_NAMES = {
   CAR_GENERATIONS: "CarGeneration",
   DEBIT_CREDIT_NOTE: "DebitCreditNote",
   FINANCIAL_ACCOUNT: "FinancialAccount",
+  // Not a domain entity: the per-year sequence documents the numbering
+  // hooks $inc. Listed so nothing registers it by a bare string either.
+  COUNTER: "Counter",
 } as const;
 
 export type ReferenceType = (typeof MODEL_NAMES)[keyof typeof MODEL_NAMES];

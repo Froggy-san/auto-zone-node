@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { model, Schema } from "mongoose";
 
 export interface IServiceFee {
@@ -17,13 +18,13 @@ const ServiceFeesSchema = new Schema<IServiceFee>(
   {
     service: {
       type: mongoose.Types.ObjectId,
-      ref: "Service",
+      ref: MODEL_NAMES.SERVICES,
       required: true,
     },
 
     category: {
       type: mongoose.Types.ObjectId,
-      ref: "Category",
+      ref: MODEL_NAMES.CATEGORIES,
       required: true,
     },
     price: {
@@ -51,4 +52,4 @@ const ServiceFeesSchema = new Schema<IServiceFee>(
   },
 );
 
-export const ServiceFee = model<IServiceFee>("ServiceFee", ServiceFeesSchema);
+export const ServiceFee = model<IServiceFee>(MODEL_NAMES.SERVICE_FEES, ServiceFeesSchema);

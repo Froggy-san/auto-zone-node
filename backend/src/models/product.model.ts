@@ -1,3 +1,4 @@
+import { MODEL_NAMES } from "../@types/modelNames";
 import mongoose, { Schema, model, Document, Query } from "mongoose";
 import { MoreDetail, ProductImage } from "../@types";
 import { NextFunction } from "express";
@@ -134,30 +135,30 @@ const productSchema = new Schema<IProduct>(
     // Relationships (SQL Foreign Keys -> MongoDB References)
     category: {
       type: Schema.Types.ObjectId,
-      ref: "Category",
+      ref: MODEL_NAMES.CATEGORIES,
     },
     productType: {
       type: Schema.Types.ObjectId,
-      ref: "ProductType",
+      ref: MODEL_NAMES.PRODUCT_TYPES,
     },
     productBrand: {
       type: Schema.Types.ObjectId,
-      ref: "ProductBrand",
+      ref: MODEL_NAMES.PRODUCT_BRANDS,
     },
     carMaker: {
       type: Schema.Types.ObjectId,
-      ref: "CarMaker",
+      ref: MODEL_NAMES.CAR_MAKERS,
       required: false,
     },
     carModel: {
       type: Schema.Types.ObjectId,
-      ref: "CarModel",
+      ref: MODEL_NAMES.CAR_MODELS,
       required: false,
     },
     generations: [
       {
         type: Schema.Types.ObjectId,
-        ref: "CarGeneration", // Ensure this matches your Generation model name
+        ref: MODEL_NAMES.CAR_GENERATIONS, // Ensure this matches your Generation model name
       },
     ],
     productImages: [productImageSchema], // This is an array of subdocuments, not references
@@ -232,7 +233,7 @@ productSchema.index({ isArchived: 1, name: 1 });
 //     });
 // });
 
-export const Product = model<IProduct>("Product", productSchema);
+export const Product = model<IProduct>(MODEL_NAMES.PRODUCT, productSchema);
 
 /*
 ok, i like the idea alot but am forced to put it aside along with the other middlewares where we set the serviceStatus and the isAvailable middleware, becasue currently i have alot to do in the front, but i want you to put those in mind for later, i will diffidently do them later, but for now, i can't seem to access this route router.get(
