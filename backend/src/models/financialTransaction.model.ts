@@ -750,36 +750,76 @@ financialTransactionSchema.pre("validate", async function () {
   this.netCashAmount = computeNetCashAmount(this);
 
   /**
-   * Derive the clearing status on a NEW row only. `isNew` is not used here
-   * because an insert whose status is already set (a backfill, a future
-   * webhook handler creating an already-settled row) should keep what it was
-   * given; the question is whether the field has a value, not whether the
-   * document is new. Either way the clearing endpoints can move it afterwards
-   * without this hook stamping their work back to the default.
+   * THE ACCOUNT IS LOADED HERE RATHER THAN PASSED IN, and it earns the read
+   * twice over: it both ENFORCES the tender/kind pairing and derives
+   * `clearingStatus`.
+   *
+   * Why the pairing is checked here as well as in the controller: a guarantee
+   * must not depend on every future caller remembering it. The controller's
+   * `assertAccountAcceptsTender` gives a better message and refuses before
+   * any work is done, which is what an admin needs - but a script, a backfill
+   * or a webhook handler inserting a row directly would sail straight past
+   * it. Same reasoning as the `blankToUndefined` setter on
+   * `processorTransactionId`: the model is the floor, the controller is the
+   * courtesy.
+   *
+   * Read once, projected to the two fields that matter, session aware via
+   * `this.$session()` - the same pattern the numbering hooks use, or the read
+   * would fall outside the transaction it belongs to. Only when the account
+   * is new or changed, so marking a cheque cleared (which re-saves the
+   * document) does not pay for it again.
+   */
+  let source: AccountClearingSource | undefined;
+
+  /**
+   * Scoped to the tenders that actually move money. A `supplier_credit` or
+   * `write_off` row carrying an account is wrong for a different reason -
+   * nothing moved, so nowhere received it - and the path's own validator says
+   * exactly that. Letting the pairing check reach it first would answer a
+   * false claim with a message about account kinds, which is true but not the
+   * point.
+   */
+  if (
+    this.account &&
+    isCashPaymentMethod(this.paymentMethod) &&
+    (this.isNew || this.isModified("account"))
+  ) {
+    const account = await FinancialAccount.findById(this.account)
+      .select("clearingSource kind isActive name")
+      .session(this.$session() ?? null)
+      .lean();
+
+    if (!account) {
+      this.invalidate(
+        "account",
+        "That financial account does not exist, so this row could never be reconciled against anything.",
+        this.account,
+      );
+    } else {
+      source = account.clearingSource;
+
+      if (!accountKindFitsTender(this.paymentMethod, account.kind)) {
+        const allowed = (
+          ACCOUNT_KINDS_BY_TENDER[this.paymentMethod] ?? []
+        ).join(" or ");
+        this.invalidate(
+          "account",
+          `A ${this.paymentMethod} payment cannot rest in "${account.name}", which is a ${account.kind} account. It needs ${allowed ? `a ${allowed} account` : "a different kind of account"}.`,
+          this.account,
+        );
+      }
+    }
+  }
+
+  /**
+   * Derive the clearing status on a NEW row only. `isNew` is not used as the
+   * test here, because an insert whose status is already set (a backfill, a
+   * future webhook handler creating an already-settled row) should keep what
+   * it was given; the question is whether the field has a value. Either way
+   * the clearing endpoints can move it afterwards without this hook stamping
+   * their work back to the default.
    */
   if (!this.clearingStatus) {
-    /**
-     * THE ACCOUNT IS LOADED HERE RATHER THAN PASSED IN, and that is a
-     * deliberate trade. Reading `clearingSource` needs the account document,
-     * which this hook does not have - so either every controller path
-     * resolves it and sets the status itself, or the hook fetches it. The
-     * first spreads one rule across a dozen call sites, which is how
-     * `clearedCashFilter()` came to be exported as a single object; so the
-     * hook pays for one small indexed read per ledger row instead. Session
-     * aware via `this.$session()`, the same pattern the numbering hooks use,
-     * or the read would fall outside the transaction it belongs to.
-     *
-     * A cheque short-circuits before the read: its answer cannot depend on
-     * the account, so there is no reason to pay for one.
-     */
-    let source: AccountClearingSource | undefined;
-    if (this.account && this.paymentMethod !== "cheque") {
-      const account = await FinancialAccount.findById(this.account)
-        .select("clearingSource")
-        .session(this.$session() ?? null)
-        .lean();
-      source = account?.clearingSource;
-    }
     this.clearingStatus = deriveClearingStatus(this.paymentMethod, source);
   }
 });
