@@ -28,6 +28,21 @@ export const paginationSchema = z.object({
   limit: z.coerce.number().int().positive().max(100).default(10),
 });
 
+/**
+ * A BOOLEAN THAT SURVIVES A FORM POST. Never `z.coerce.boolean()`: coercion
+ * runs `Boolean(value)` and `Boolean("false") === true`, so the string a
+ * multipart form sends for an unchecked box SETS the flag instead of clearing
+ * it - which means the flag can never be turned off through the API.
+ *
+ * Anything that is not a recognisable boolean is passed through untouched, so
+ * `z.boolean()` reports it rather than silently accepting a truthy value.
+ */
+export const booleanish = z.preprocess((val) => {
+  if (val === "true" || val === true) return true;
+  if (val === "false" || val === false) return false;
+  return val;
+}, z.boolean());
+
 export const carray = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((val) => {
     if (typeof val === "string") return [val];

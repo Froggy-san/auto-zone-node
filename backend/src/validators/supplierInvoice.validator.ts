@@ -15,14 +15,29 @@ const itemSchema = z.object({
     .number()
     .positive()
     .positive("Ordered stock quantities must be greater than zero."),
+  /**
+   * No `.int()`. Whether a fraction is legitimate depends on the product's
+   * `unitOfMeasurement` - 2.5 litres of coolant is real, 2.5 brake pads is a
+   * typo - and the payload carries only an id, so this schema cannot tell.
+   * `assertQuantityFitsUnit` makes that call in the controller, once the
+   * product document is in hand. Forcing an integer here was arbitrary in
+   * both directions: it let a fractional `orderedQuantity` through beside it,
+   * and it made receiving a part-litre impossible.
+   */
   receivedQuantity: z.coerce
     .number()
-    .int()
     .min(0, "Received stock quantities cannot be negative."),
   costPriceBeforeTax: z.coerce.number().positive(),
   discountPercentage: z.coerce.number().min(0).max(100).default(0),
   taxRatePercentage: z.coerce.number().min(0).max(100).default(14), // Matches Egyptian standard VAT rate
-  isReturned: z.coerce.boolean().optional().default(false),
+  // `isReturned` is deliberately NOT accepted here. It is a stored flag that
+  // only the cancel path writes, and `activeLines()` reads it to take a line
+  // out of the freight pool - so letting a client set it re-spreads that
+  // line's freight onto the OTHER lines of the invoice, moving their WAC
+  // because something happened to a different product. It also zeroed the
+  // line's effective received quantity, stripping its stock off the shelf
+  // outside any return document. Goods going back to a supplier are a
+  // `SupplierReturn`; "nothing more is coming" is `isShortClosed`.
   // Optional strategic retail modification selectors
   newRetailPrice: z.coerce.number().positive().optional(),
   newSalePrice: z.coerce.number().positive().min(0).optional(),

@@ -12,7 +12,10 @@ import {
   UpdateSupplierReturnDraftInput,
   WriteOffSupplierReturnInput,
 } from "../validators/supplierReturn.validation";
-import { formatNumberToFixed } from "../utils/helper";
+import {
+  assertQuantityFitsUnit,
+  formatNumberToFixed,
+} from "../utils/helper";
 import { catchAsync } from "../utils/catchAsync";
 import { MODEL_NAMES } from "../@types/modelNames";
 import StockLogs from "../models/stockLogsModel";
@@ -287,6 +290,11 @@ export const createSupplierReturn = catchAsync(
             404,
           );
         }
+
+        // A return quantity has to fit the product's unit of measure too -
+        // see assertQuantityFitsUnit. Checked here rather than in Zod because
+        // the rule needs the product document, not just the payload.
+        assertQuantityFitsUnit(dbProduct, Number(itemCopy.quantity) || 0);
 
         const itemInInvoice = supplierInvoice.items.find(
           (i) => i._id.toString() === invoiceItemIdStr,
@@ -650,6 +658,11 @@ export const updateSupplierReturn = catchAsync(
             404,
           );
         }
+
+        // A return quantity has to fit the product's unit of measure too -
+        // see assertQuantityFitsUnit. Checked here rather than in Zod because
+        // the rule needs the product document, not just the payload.
+        assertQuantityFitsUnit(dbProduct, Number(itemCopy.quantity) || 0);
 
         const itemInInvoice = supplierInvoice.items.find(
           (i) => i._id.toString() === invoiceItemIdStr,

@@ -676,7 +676,11 @@ export const updateService = catchAsync(
                     change: isEnteringCancelledOrReturned ? p.count : -p.count,
                     previousStock: dbProduct.stock,
                     currentStock: dbProduct.stock + stockChange,
-                    reason: "return",
+                    // "customer-return", not "return": the latter is not in
+                    // STOCK_CHANGE_REASON at all, so this write threw a Mongoose
+                    // enum error and rolled the transaction back - cancelling or
+                    // returning a service with parts on it could never succeed.
+                    reason: "customer-return",
                     user: user._id,
                   };
                 })

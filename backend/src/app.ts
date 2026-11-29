@@ -45,7 +45,28 @@ const app = express();
 //   }
 //   next();
 // });
-app.set("query parser", "extended"); // extends the queries
+/**
+ * QUERY PARSING. `APIFeatures` is built on nested query params - the frontend
+ * sends `?price[gte]=100&carModel[in][]=a&carModel[in][]=b` - so the parser
+ * has to rebuild objects and arrays out of the query string. That is what qs
+ * does and Express's own simple parser does not.
+ *
+ * It is set as a FUNCTION rather than the "extended" string so that
+ * `arrayLimit` can be raised. qs defaults it to 20, and the limit is not a
+ * rejection: past it, qs silently hands back an OBJECT keyed by index
+ * ({ "0": …, "21": … }) instead of an array. Mongo then receives
+ * `{ $in: { "0": "…" } }`, which matches nothing, so a filter over 21 ids
+ * returns an empty list while a filter over 20 works - a bug that only shows
+ * up once a real catalogue is loaded and looks like missing data, not like a
+ * parsing fault.
+ *
+ * `depth` is left at the qs default of 5 on purpose. Our deepest legitimate
+ * shape is two levels (`field[operator]=value`), and an unbounded depth is a
+ * cheap way for a request to make the parser allocate.
+ */
+app.set("query parser", (str: string) =>
+  qs.parse(str, { arrayLimit: 200, allowPrototypes: false }),
+);
 // // Middlewares
 app.use(
   helmet({

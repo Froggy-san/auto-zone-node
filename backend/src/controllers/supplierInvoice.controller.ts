@@ -27,7 +27,10 @@ import {
 } from "../validators/supplierInvoice.validator";
 import { MODEL_NAMES } from "../@types/modelNames";
 import { isStockTouched } from "./stockLogs.controller";
-import { formatNumberToFixed } from "../utils/helper";
+import {
+  assertQuantityFitsUnit,
+  formatNumberToFixed,
+} from "../utils/helper";
 import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { FinancialTransaction } from "../models/financialTransaction.model";
 import { DebitCreditNote } from "../models/debitCreditNote.model";
@@ -219,6 +222,14 @@ export const createSupplierInvoice = catchAsync(
               400,
             );
           }
+
+          // A quantity has to fit how the product is measured: 2.5 litres of
+          // coolant is real, 2.5 brake pads is a typo. The payload carries only
+          // an id, so Zod cannot answer this - the rule needs the product
+          // document, which is why it is a controller check. Both figures are
+          // tested: ordered is the commitment, received is what landed.
+          assertQuantityFitsUnit(dbProduct, lineOrderedQty);
+          assertQuantityFitsUnit(dbProduct, lineReceivedQty);
           // Total cost for this line item row before any discounts/taxes
 
           const lineCostPerUnit = item.costPriceBeforeTax;
@@ -2359,6 +2370,20 @@ export const addBoughtItem = catchAsync(
           if (!targetNewProduct)
             throw new AppError("Target inventory catalog index missing", 404);
 
+          // This legacy endpoint shares `addBoughtItemSchema` with
+          // `addInvoiceItem`, so the unit-of-measure check has to be here too:
+          // the schema no longer forces `receivedQuantity` to a whole number
+          // (it cannot know the product's unit), and leaving this route out
+          // would turn that into a way in for a fractional brake pad.
+          assertQuantityFitsUnit(
+            targetNewProduct,
+            Number(rest.orderedQuantity) || 0,
+          );
+          assertQuantityFitsUnit(
+            targetNewProduct,
+            Number(rest.receivedQuantity) || 0,
+          );
+
           const workingItems = supplierInvoice.items;
 
           workingItems.push({
@@ -2699,6 +2724,12 @@ export const addInvoiceItem = catchAsync(
         );
       }
 
+      // See the note in createSupplierInvoice: the unit of measure decides
+      // whether a fractional quantity is a real measurement or a typo, and
+      // only the product document knows.
+      assertQuantityFitsUnit(dbProduct, Number(rest.orderedQuantity) || 0);
+      assertQuantityFitsUnit(dbProduct, receivedQty);
+
       supplierInvoice.items.push({
         ...rest,
         product: dbProduct._id,
@@ -2962,9 +2993,7 @@ export const updateSupplierItem = catchAsync(
               rest.taxRatePercentage !==
                 (itemBeingUpdated.taxRatePercentage || 0)) ||
             (rest.orderedQuantity !== undefined &&
-              rest.orderedQuantity !== oldOrderedQty) ||
-            (rest.isReturned !== undefined &&
-              rest.isReturned !== oldIsReturned);
+              rest.orderedQuantity !== oldOrderedQty);
 
           const isQuantityReceivedUpdate =
             rest.receivedQuantity !== undefined &&
@@ -3066,8 +3095,10 @@ export const updateSupplierItem = catchAsync(
           // ----------------------------------
 
           // 2. Apply updates (Safe to do now, as we blocked invalid financial changes above)
-          if (typeof rest.isReturned === "boolean")
-            itemBeingUpdated.isReturned = rest.isReturned;
+          // `isReturned` is not assignable from a request: see the note on the
+          // validator. `oldIsReturned` below is still read, because a line in
+          // the database may already carry it from the cancel path or from
+          // before this was closed off - it just cannot change here any more.
           if (typeof rest.orderedQuantity === "number")
             itemBeingUpdated.orderedQuantity = rest.orderedQuantity;
           if (typeof rest.receivedQuantity === "number")
@@ -3124,6 +3155,20 @@ export const updateSupplierItem = catchAsync(
           ).session(session);
           if (!dbProduct)
             throw new AppError("Database master catalog asset dropped", 404);
+
+          // A quantity has to fit how the product is measured: 2.5 litres of
+          // coolant is real, 2.5 brake pads is a typo. The payload carries only
+          // an id, so Zod cannot answer this - the rule needs the product
+          // document, which is why it is a controller check. Both figures are
+          // tested: ordered is the commitment, received is what landed.
+          assertQuantityFitsUnit(
+            dbProduct,
+            itemBeingUpdated.orderedQuantity || 0,
+          );
+          assertQuantityFitsUnit(
+            dbProduct,
+            itemBeingUpdated.receivedQuantity || 0,
+          );
 
           // Freeze freight for whatever arrived in this request. A negative
           // change releases freight back to the pool at the rate those units

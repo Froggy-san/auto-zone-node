@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { objectIdSchema, paramIdSchema } from "./commen";
+import { objectIdSchema, paramIdSchema, booleanish } from "./commen";
 import { UNITS_OF_MEASUREMENTS } from "../models/product.model";
 
 // 1. Define the sub-schema for the "Table" inside MoreDetails
@@ -21,11 +21,9 @@ const moreDetailSchema = z.object({
  * form sends for an unchecked box sets the flag instead of clearing it. Every
  * boolean on this schema has to go through here.
  */
-const booleanish = z.preprocess((val) => {
-  if (val === "true" || val === true) return true;
-  if (val === "false" || val === false) return false;
-  return val;
-}, z.boolean());
+// Moved to ./commen so every schema with a form-posted boolean can use it;
+// the reasoning above is why it must not be `z.coerce.boolean()`.
+
 
 // body: z.object({}) here we are telling that the createProductSchema is an object that contains the body object in it
 export const createProductSchema = z.object({

@@ -205,9 +205,11 @@ export const updateProductSold = catchAsync(
               change: stockChange,
               previousStock: relatedProduct.stock,
               currentStock: relatedProduct.stock + stockChange,
+              // Same bug as service.controller: "return" is not a member of
+              // STOCK_CHANGE_REASON, so marking a sold line returned threw.
               reason:
                 finalIsReturned && !productSold.isReturned
-                  ? "return"
+                  ? "customer-return"
                   : "sale-quantity-updated",
               user: user._id,
             },

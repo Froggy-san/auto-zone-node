@@ -1,5 +1,5 @@
 import z from "zod";
-import { objectIdSchema } from "./commen";
+import { objectIdSchema, booleanish } from "./commen";
 
 export const ProductSoldShape = z.object({
   product: objectIdSchema,
@@ -8,7 +8,7 @@ export const ProductSoldShape = z.object({
   discountPerUnit: z.coerce.number().positive(),
   // totalPriceAfterDiscount: z.coerce.number().positive(),
   count: z.coerce.number().positive(),
-  isReturned: z.coerce.boolean().default(false),
+  isReturned: booleanish.default(false),
   note: z.string().default(""),
 });
 

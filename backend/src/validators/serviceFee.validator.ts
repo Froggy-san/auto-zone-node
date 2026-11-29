@@ -1,5 +1,5 @@
 import z from "zod";
-import { objectIdSchema } from "./commen";
+import { objectIdSchema, booleanish } from "./commen";
 // 1. Define the raw shape without refinements
 const ServiceFeeShape = z.object({
   category: objectIdSchema,
@@ -7,7 +7,7 @@ const ServiceFeeShape = z.object({
   price: z.coerce.number().positive(),
   discount: z.coerce.number().default(0),
   // totalPriceAfterDiscount: z.coerce.number().positive(),
-  isReturned: z.coerce.boolean().default(false),
+  isReturned: booleanish.default(false),
   note: z.string(),
 });
 

@@ -156,7 +156,7 @@ export interface ISupplierInvoice extends Document {
 
 const invoiceItemSchema = new Schema(
   {
-    product: { type: Schema.Types.ObjectId, ref: "Product", required: true },
+    product: { type: Schema.Types.ObjectId, ref: MODEL_NAMES.PRODUCT, required: true },
     orderedQuantity: {
       type: Number,
       required: true,
@@ -180,6 +180,25 @@ const invoiceItemSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: MODEL_NAMES.DEBIT_CREDIT_NOTE,
     },
+    /**
+     * LEGACY / INTERNAL. "This line is dead" - `activeLines()` reads it to
+     * take the line out of the freight pool, and the received quantity is
+     * treated as 0 while it is set.
+     *
+     * NOT settable through the API, and must not be wired to returns. A
+     * return is goods going back on a `SupplierReturn`, which deliberately
+     * leaves `receivedQuantity` alone: the invoice records what the supplier
+     * actually delivered, and that is also the basis for `shippingAbsorbed`
+     * and for the return quantity limit. Setting this on a return would
+     * re-spread the line's freight across the OTHER lines at the next bill
+     * correction, moving their WAC because something happened to a different
+     * product. "Nothing more is coming" is `isShortClosed`.
+     *
+     * The only writer left is the invoice-cancel path, where it is redundant
+     * with `status === "canceled"`. It should eventually be deleted and
+     * `activeLines()` keyed on `isShortClosed` alone; that is a data
+     * migration plus ~30 branches in this controller, so it is its own change.
+     */
     isReturned: { type: Boolean, default: false },
     expiresAt: { type: Date },
     note: String,
@@ -189,7 +208,7 @@ const invoiceItemSchema = new Schema(
 
 const supplierInvoiceSchema = new Schema<ISupplierInvoice>(
   {
-    createdBy: { type: mongoose.Types.ObjectId, ref: "User", required: true },
+    createdBy: { type: mongoose.Types.ObjectId, ref: MODEL_NAMES.USERS, required: true },
 
     fulfilledAt: {
       type: Date,
@@ -197,7 +216,7 @@ const supplierInvoiceSchema = new Schema<ISupplierInvoice>(
     invoiceNumber: { type: String, required: true, unique: true, trim: true },
     supplierId: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Supplier",
+      ref: MODEL_NAMES.SUPPLIER,
       required: true,
     },
     items: [invoiceItemSchema],
