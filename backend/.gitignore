@@ -1,4 +1,7 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+# Backend (Express + TypeScript). This file was a copy of a Next.js template,
+# so most of it described a framework this workspace does not use while the
+# two things that actually matter here - the build output and `.env` - were
+# both missing.
 
 # dependencies
 /node_modules
@@ -6,31 +9,36 @@
 .pnp.js
 .yarn/install-state.gz
 
+# build output: `npm run build` -> tsc -> dist/
+/dist
+*.tsbuildinfo
+
 # testing
 /coverage
 
-# next.js
-/.next/
-/out/
+# SECRETS. `.env` holds DATABASE_PASSWORD and JWT_SECRET.
+#
+# CAUTION: a pattern here only stops git picking the file up in FUTURE. A file
+# that is already tracked keeps being tracked, and every version of it already
+# in the history stays there. Untracking is `git rm --cached backend/.env`;
+# removing it from the history is a rewrite, and either way the secrets it has
+# already carried must be rotated.
+.env
+.env.*
+!.env.example
 
-# production
-/build
+# NOT ignored, deliberately: public/uploads already has 80 tracked files, so
+# the images are evidently delivered by committing them. Ignoring it now would
+# silently stop new uploads reaching production. Worth changing, but that is a
+# deployment decision, not a cleanup.
 
-# misc
-.DS_Store
-*.pem
-
-# debug
+# logs
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+*.log
 
-# local env files
-# .env*.local
-
-# vercel
-.vercel
-
-# typescript
-*.tsbuildinfo
-next-env.d.ts
+# misc
+.DS_Store
+Thumbs.db
+*.pem

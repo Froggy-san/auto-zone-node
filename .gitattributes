@@ -1,0 +1,17 @@
+# Normalise line endings. Git already stores text as LF; this says so
+# explicitly and checks it out as LF on every platform, so a Windows editor
+# writing CRLF does not turn a two-line change into a whole-file diff - and
+# so tooling that reads source as bytes (our offline suites assert on source
+# text) sees the same thing everywhere.
+* text=auto eol=lf
+
+# Binary: never touch these.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.webp  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.woff  binary
+*.woff2 binary

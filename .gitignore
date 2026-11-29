@@ -1,0 +1,25 @@
+# Repo-root ignores. Per-workspace rules live in backend/.gitignore and
+# frontend/.gitignore; this file is only for things that sit at the root or
+# apply to the whole repo.
+
+# JetBrains IDEs (WebStorm / IntelliJ) write per-machine workspace state here:
+# window layout, run configurations, local history, the SQL console's cached
+# credentials. None of it describes the project, and committing it means every
+# machine fights over the same file.
+.idea/
+
+# VS Code keeps the same kind of per-machine state, with the exception of
+# shared project settings, which are worth committing.
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Secrets. NOTE: adding a pattern here does NOT untrack a file that is already
+# committed - see the note in backend/.gitignore.
+.env
+.env.*
+!.env.example
+
+# OS cruft
+.DS_Store
+Thumbs.db
