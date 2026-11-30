@@ -83,6 +83,64 @@ const valueDate = z.coerce
   })
   .optional();
 
+/**
+ * A REPORTING DATE BOUND. Looser than `valueDate`: a report may be asked for
+ * a range that runs into the future (it simply returns nothing), so there is
+ * no future ceiling here - only the same pre-2000 typo guard, because
+ * `0226-01-01` is otherwise accepted in silence and the report comes back
+ * empty for a reason nobody can see.
+ *
+ * `to` is INCLUSIVE to the end of the day. A bare `2026-11-30` parses to
+ * midnight, so a payment entered at 14:00 that day would fall outside a range
+ * the admin believes ends on the 30th - the single most common off-by-one in
+ * period reporting. A value that carries no time component is pushed to
+ * 23:59:59.999; one that does is respected as given.
+ */
+const dateBound = (endOfDay: boolean) =>
+  z.preprocess(
+    (val) => {
+      if (typeof val !== "string") return val;
+      const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(val.trim());
+      if (!dateOnly) return val;
+      return endOfDay ? `${val.trim()}T23:59:59.999` : `${val.trim()}T00:00:00.000`;
+    },
+    z.coerce
+      .date({
+        error: "That date could not be read - send a date like 2026-11-30",
+      })
+      .refine((d) => d.getFullYear() >= 2000, {
+        message: "That date looks mistyped - it is before the year 2000",
+      }),
+  );
+
+/**
+ * GET /financialTransactions/summary
+ *
+ * Both bounds are optional: the default period is the current calendar month,
+ * which is what a cash report is asked for most of the time.
+ *
+ * NOTE for the controller: `validate` deliberately does not write back onto
+ * `req.query` (Express 5 makes it read-only), so the COERCED dates never reach
+ * the handler through the request. The handler re-parses `req.query` with this
+ * same schema rather than coercing by hand - one set of rules, applied twice,
+ * instead of two sets that can drift.
+ */
+export const financialSummarySchema = z.object({
+  query: z
+    .object({
+      from: dateBound(false).optional(),
+      to: dateBound(true).optional(),
+    })
+    .refine((q) => !q.from || !q.to || q.from <= q.to, {
+      message: "`from` is after `to` - the period runs backwards",
+      path: ["from"],
+    }),
+});
+
+export type FinancialSummaryQuery = z.infer<
+  typeof financialSummarySchema
+>["query"];
+
 const settlementDetailFields = {
   /**
    * The bank's reference, the cheque number, the transfer confirmation code -

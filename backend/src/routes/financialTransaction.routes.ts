@@ -4,6 +4,7 @@ import { validate } from "../middleware/validateMiddleware";
 import {
   addServicePayment,
   getAllFinancialTransactions,
+  getFinancialSummary,
   markTransactionBounced,
   markTransactionCleared,
   getFinancialTransaction,
@@ -27,6 +28,7 @@ import {
   servicePaymentSchema,
   updateCreditNoteRefundMethodSchema,
   writeOffSupplierInvoiceSchema,
+  financialSummarySchema,
 } from "../validators/financialTransaction.validator";
 import { paramIdSchema } from "../validators/commen";
 
@@ -121,6 +123,11 @@ router.patch(
   validate(markTransactionBouncedSchema),
   markTransactionBounced,
 );
+
+// THE CASH REPORT. Registered BEFORE "/:id" on purpose: Express matches in
+// declaration order, so with the parameterised route first, GET /summary would
+// be read as GET /:id with id="summary" and fail the ObjectId validator.
+router.get("/summary", validate(financialSummarySchema), getFinancialSummary);
 
 router.route("/").get(getAllFinancialTransactions);
 router.route("/:id").get(validate(paramIdSchema), getFinancialTransaction);

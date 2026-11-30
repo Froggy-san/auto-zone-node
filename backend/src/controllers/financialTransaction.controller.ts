@@ -32,6 +32,10 @@ import {
   IFinancialTransaction,
   isCashPaymentMethod,
   TransactionType,
+  clearedCashFilter,
+  INBOUND_TRANSACTION_TYPES,
+  TRANSACTION_TYPES,
+  NON_CASH_PAYMENT_METHODS,
 } from "../models/financialTransaction.model";
 import { FinancialAccount } from "../models/financialAccount.model";
 import { MODEL_NAMES } from "../@types/modelNames";
@@ -51,6 +55,7 @@ import {
   ReverseFinancialTransactionInput,
   UpdateCreditNoteRefundMethodInput,
   WriteOffSupplierInvoiceInput,
+  financialSummarySchema,
 } from "../validators/financialTransaction.validator";
 import { formatNumberToFixed } from "../utils/helper";
 import {
@@ -146,6 +151,240 @@ const assertAccountAcceptsTender = async (
 
 export const getAllFinancialTransactions = getAll(FinancialTransaction);
 export const getFinancialTransaction = getOne(FinancialTransaction);
+
+/**
+ * THE CASH REPORT. `GET /financialTransactions/summary?from=&to=`
+ *
+ * Everything underneath this already existed - `clearedCashFilter()`,
+ * `netCashAmount`, the two compound indexes - with no endpoint reading it, so
+ * none of it was reachable. This is that endpoint, and it answers four
+ * different questions that must not be mixed up:
+ *
+ *   1. CASH FLOW over a period        cut on `transactionDate`
+ *   2. POSITION per account           ALL TIME, never a period
+ *   3. OUTSTANDING instruments        the bank-reconciliation line
+ *   4. NON-CASH settlements           real, but no bank was involved
+ *
+ * WHY 2 IS NOT PERIOD-SCOPED. "How much is in the till" is not a question
+ * about November; it is the sum of everything that ever went in or out. Apply
+ * the period filter to it and the figure means "the movement during November",
+ * which is already answer 1 - and anyone reading it as a balance would be out
+ * by every transaction before the 1st. The period bounds are deliberately
+ * ignored here.
+ *
+ * WHY EVERY CASH FIGURE GOES THROUGH `clearedCashFilter()`. It is exported as
+ * a single object precisely so this cannot be half-remembered: filtering on
+ * `CASH_PAYMENT_METHODS` alone counts an uncleared cheque as money in the bank
+ * from the moment it was typed, and filtering on `clearingStatus` alone counts
+ * store credit and write-offs as cash.
+ *
+ * THE SIGN COMES FROM `transactionType`, NOT FROM `netCashAmount`.
+ * `netCashAmount` is a magnitude - `amount - fee` inbound, `amount + fee`
+ * outbound - and says nothing about direction. `INBOUND_TRANSACTION_TYPES`
+ * (`income`, `refund_in`) is what decides it, the same list
+ * `computeNetCashAmount()` branches on, so one convention covers both.
+ *
+ * REVERSALS NEED NO SPECIAL HANDLING. A mirror row carries the OPPOSITE
+ * `transactionType` and the same amount, so a signed sum nets the pair to zero
+ * on its own. A bounced cheque nets out twice over: the original is stamped
+ * `failed` and the mirror inherits `cheque`, hence `pending`, so
+ * `clearedCashFilter()` excludes both - which is right, because that money
+ * never touched the bank at all.
+ */
+export const getFinancialSummary = catchAsync(
+  async (req: Request, res: Response) => {
+    // `validate` does not write back onto `req.query` - Express 5 makes it a
+    // read-only getter - so the coerced dates never arrive through the
+    // request. Re-parse with the SAME schema rather than coercing by hand, so
+    // there is one set of rules instead of two that can drift. The route still
+    // runs `validate` first, so by here this cannot fail.
+    const { from: fromInput, to: toInput } = financialSummarySchema.parse({
+      query: req.query,
+    }).query;
+
+    const now = new Date();
+    const from =
+      fromInput ?? new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    const to = toInput ?? now;
+    const period = { transactionDate: { $gte: from, $lte: to } };
+
+    const inbound = [...INBOUND_TRANSACTION_TYPES];
+    /** Signed by direction: inbound adds, outbound subtracts. */
+    const signedNet = {
+      $sum: {
+        $cond: [
+          { $in: ["$transactionType", inbound] },
+          "$netCashAmount",
+          { $multiply: ["$netCashAmount", -1] },
+        ],
+      },
+    };
+
+    const [byType, byAccount, pendingRows, nonCash] = await Promise.all([
+      // 1. CASH FLOW over the period, one bucket per transaction type.
+      FinancialTransaction.aggregate([
+        { $match: { ...clearedCashFilter(), ...period } },
+        {
+          $group: {
+            _id: "$transactionType",
+            count: { $sum: 1 },
+            settled: { $sum: "$amount" },
+            cash: { $sum: "$netCashAmount" },
+            fees: { $sum: { $ifNull: ["$settlementFee", 0] } },
+          },
+        },
+      ]),
+
+      // 2. POSITION per account - ALL TIME. See the header.
+      FinancialTransaction.aggregate([
+        { $match: { ...clearedCashFilter(), account: { $ne: null } } },
+        {
+          $group: {
+            _id: "$account",
+            cleared: signedNet,
+            movements: { $sum: 1 },
+            fees: { $sum: { $ifNull: ["$settlementFee", 0] } },
+          },
+        },
+        {
+          $lookup: {
+            // Resolved from the model rather than written as a literal, for
+            // the reason MODEL_NAMES exists: Mongoose derives the collection
+            // name, and guessing it here would be a second source of truth.
+            from: FinancialAccount.collection.name,
+            localField: "_id",
+            foreignField: "_id",
+            as: "acc",
+          },
+        },
+        { $unwind: { path: "$acc", preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            _id: 0,
+            account: "$_id",
+            name: "$acc.name",
+            kind: "$acc.kind",
+            currency: "$acc.currency",
+            clearingSource: "$acc.clearingSource",
+            isActive: "$acc.isActive",
+            clearedBalance: { $round: ["$cleared", 2] },
+            movements: 1,
+            feesBorne: { $round: ["$fees", 2] },
+          },
+        },
+        { $sort: { kind: 1, name: 1 } },
+      ]),
+
+      // 3. OUTSTANDING instruments: recorded, not yet settled at the bank.
+      //    Book balance minus these IS the bank balance, which is why they are
+      //    listed and not merely counted. Not period-scoped either - a cheque
+      //    written in October is still outstanding in November, and a report
+      //    that dropped it would reconcile to nothing.
+      FinancialTransaction.find({ clearingStatus: "pending" })
+        .select(
+          "transactionType amount netCashAmount settlementFee paymentMethod externalReference transactionDate referenceType referenceId account reversalOf",
+        )
+        .populate("account", "name kind")
+        .sort({ transactionDate: 1 })
+        .lean(),
+
+      // 4. NON-CASH settlements over the period. These settle a document
+      //    without a bank being involved, so they are reported APART from the
+      //    cash figures rather than folded into them - `amount`, not
+      //    `netCashAmount`, since there is no fee and no account.
+      FinancialTransaction.aggregate([
+        {
+          $match: {
+            paymentMethod: { $in: [...NON_CASH_PAYMENT_METHODS] },
+            ...period,
+          },
+        },
+        {
+          $group: {
+            _id: "$paymentMethod",
+            count: { $sum: 1 },
+            total: { $sum: "$amount" },
+          },
+        },
+      ]),
+    ]);
+
+    const round2 = (n: number) => Number((n || 0).toFixed(2));
+    const bucket = (t: string) => byType.find((b: any) => b._id === t);
+    const flow = Object.fromEntries(
+      TRANSACTION_TYPES.map((t) => {
+        const b = bucket(t);
+        return [
+          t,
+          {
+            count: b?.count ?? 0,
+            settled: round2(b?.settled ?? 0),
+            cash: round2(b?.cash ?? 0),
+          },
+        ];
+      }),
+    ) as Record<
+      TransactionType,
+      { count: number; settled: number; cash: number }
+    >;
+
+    const cashIn = inbound.reduce((s, t) => s + flow[t].cash, 0);
+    const cashOut = TRANSACTION_TYPES.filter(
+      (t) => !inbound.includes(t),
+    ).reduce((s, t) => s + flow[t].cash, 0);
+
+    // Signed, so the bank-reconciliation line is a single subtraction:
+    // clearedBalance + outstanding.net = what the statement will eventually
+    // read. An inbound pending row (the mirror of a bounced cheque) therefore
+    // adds back rather than being silently dropped.
+    const pendingIn = pendingRows
+      .filter((r: any) => inbound.includes(r.transactionType))
+      .reduce((s: number, r: any) => s + (r.netCashAmount || 0), 0);
+    const pendingOut = pendingRows
+      .filter((r: any) => !inbound.includes(r.transactionType))
+      .reduce((s: number, r: any) => s + (r.netCashAmount || 0), 0);
+
+    return res.status(200).json({
+      status: "success",
+      data: {
+        period: { from, to },
+        cash: {
+          in: round2(cashIn),
+          out: round2(cashOut),
+          net: round2(cashIn - cashOut),
+          settlementFees: round2(
+            byType.reduce((s: number, b: any) => s + (b.fees || 0), 0),
+          ),
+          byType: flow,
+        },
+        accounts: byAccount,
+        outstanding: {
+          count: pendingRows.length,
+          in: round2(pendingIn),
+          out: round2(pendingOut),
+          net: round2(pendingIn - pendingOut),
+          rows: pendingRows.map((r: any) => ({
+            ...r,
+            // `isReversal` is a virtual, and `.lean()` skips virtuals - so it
+            // is computed here. It matters on this list: a pending row that is
+            // a reversal is not an instrument we are waiting on, it is one the
+            // bank already returned.
+            isReversal: Boolean(r.reversalOf),
+          })),
+        },
+        nonCash: Object.fromEntries(
+          NON_CASH_PAYMENT_METHODS.map((m) => {
+            const b = nonCash.find((x: any) => x._id === m);
+            return [
+              m,
+              { count: b?.count ?? 0, total: round2(b?.total ?? 0) },
+            ];
+          }),
+        ),
+      },
+    });
+  },
+);
 
 // ============================================================================
 // SUPPLIER SIDE
