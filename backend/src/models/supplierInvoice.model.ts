@@ -163,7 +163,32 @@ const invoiceItemSchema = new Schema(
       min: 1,
     },
     receivedQuantity: { type: Number, required: true, min: 0, default: 0 },
-    costPriceBeforeTax: { type: Number, required: true },
+    /**
+     * WHAT THE SUPPLIER CHARGED PER UNIT, BEFORE DISCOUNT AND TAX.
+     *
+     * `min: 0`, not a positive floor. **Zero is a real price**: a free sample,
+     * a warranty replacement, a no-charge part sent to make good a short
+     * delivery. Forbidding it would force the admin to invent a figure the
+     * supplier never billed, which is the same failure
+     * `adjustSupplierItemCost` avoids by refusing to make them falsify an
+     * invoice to match a correction. Under weighted average costing, units
+     * arriving at 0 genuinely do pull the average down - that is not a
+     * distortion, it is what getting goods for nothing does. (Distinct from
+     * the zero-WAC problem on stock adjustments, which is a pool with NO cost
+     * basis at all, not priced units joined by free ones.)
+     *
+     * Negative is refused, because a purchase line cannot charge us less than
+     * nothing - a supplier paying us is a credit note, not a line item. The
+     * floor lives here as well as in Zod because a script, import or backfill
+     * never passes through the validator, and because a trustworthy zero is
+     * what lets `isOverRefund` treat a zero-cost line as a real ceiling of 0
+     * rather than as "no basis to compare against".
+     */
+    costPriceBeforeTax: {
+      type: Number,
+      required: true,
+      min: [0, "A line cost cannot be negative - a supplier paying us is a credit note, not a purchase line."],
+    },
     discountPercentage: { type: Number, default: 0 }, // Individual line discount
     taxRatePercentage: { type: Number, default: 14 }, // Standard local tax rate (e.g., 14% VAT)
     originalRetailPriceBaseline: { type: Number },

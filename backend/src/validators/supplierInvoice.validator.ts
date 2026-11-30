@@ -27,7 +27,15 @@ const itemSchema = z.object({
   receivedQuantity: z.coerce
     .number()
     .min(0, "Received stock quantities cannot be negative."),
-  costPriceBeforeTax: z.coerce.number().positive(),
+  /**
+   * `.min(0)`, not `.positive()`. `.positive()` rejected 0, which made a free
+   * sample or a warranty replacement impossible to record - the admin would
+   * have had to invent a price the supplier never charged. See the field on
+   * the model for why zero is a legitimate cost and negative is not.
+   */
+  costPriceBeforeTax: z.coerce
+    .number()
+    .min(0, "A line cost cannot be negative. Use 0 for goods supplied free of charge."),
   discountPercentage: z.coerce.number().min(0).max(100).default(0),
   taxRatePercentage: z.coerce.number().min(0).max(100).default(14), // Matches Egyptian standard VAT rate
   // `isReturned` is deliberately NOT accepted here. It is a stored flag that

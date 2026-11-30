@@ -341,18 +341,45 @@ export const OVER_REFUND_EPSILON = 0.01;
  * already accounted as a loss. Including freight in the ceiling would let a
  * refund quietly exceed the invoice by the freight rate.
  *
- * Returns false when there is no basis to compare against - a line snapshotted
- * before the field existed, or an invoice line with no cost - because the
- * honest answer there is "unknown", and refusing on an unknown would block
- * legitimate returns on historical data.
+ * MISSING AND ZERO ARE DIFFERENT ANSWERS, and collapsing them left a hole.
+ *
+ *   undefined -> UNKNOWN. The snapshot was never taken: a line written before
+ *     `billedUnitCostAtReturn` existed, or one inserted directly. There is no
+ *     ceiling to compare against, so the guard stands down. Refusing on an
+ *     unknown would block a legitimate return on data that cannot answer the
+ *     question - the same reasoning as `deriveClearingStatus` falling back to
+ *     `cleared` for an account it cannot resolve rather than guessing
+ *     `pending` and hiding the money.
+ *
+ *   0 -> KNOWN, AND THE CEILING IS ZERO. The supplier charged nothing: a free
+ *     sample, a warranty replacement, a 100%-discounted promo line. Sending
+ *     those units back entitles us to nothing, because nothing was paid, so
+ *     ANY positive refund is money above what they charged and wants the same
+ *     acknowledgement as any other over-refund. It is not blocked - a supplier
+ *     paying goodwill on a free part is real - it just has to say so, and
+ *     `overRefundReason` is then the only record of why cash arrived for goods
+ *     that were never billed.
+ *
+ * Treating 0 as "no basis" meant a free-sample line had NO cap at all, which
+ * is the one line where an unexplained refund is least defensible. That
+ * distinction is only trustworthy because `SupplierInvoice.items[]
+ * .costPriceBeforeTax` now carries `min: 0` in the model as well as in Zod: a
+ * zero there means "free", and can no longer be a malformed line that slipped
+ * past the validator.
  */
 export const isOverRefund = (item: {
   unitRefundAmount?: number;
   billedUnitCostAtReturn?: number;
 }): boolean => {
-  const billed = Number(item.billedUnitCostAtReturn) || 0;
-  if (billed <= 0) return false;
-  return (Number(item.unitRefundAmount) || 0) - billed > OVER_REFUND_EPSILON;
+  const billed = item.billedUnitCostAtReturn;
+  // Unknown: no snapshot was ever taken. Not the same as a billed cost of 0.
+  if (billed === undefined || billed === null || Number.isNaN(Number(billed)))
+    return false;
+  // Negative is impossible on an invoice line now, but if one ever arrives
+  // from old data the honest reading is "unusable", not "ceiling below zero".
+  if (Number(billed) < 0) return false;
+  return (Number(item.unitRefundAmount) || 0) - Number(billed) >
+    OVER_REFUND_EPSILON;
 };
 
 const supplierReturnItemSchema = new Schema<ISupplierReturnItem>({
