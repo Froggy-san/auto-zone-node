@@ -43,6 +43,8 @@ import mongoose from "mongoose";
 
 dotenv.config({ path: "./.env" });
 
+import { applyDnsOverride } from "../utils/dnsOverride";
+
 import {
   FinancialAccount,
   type FinancialAccountKind,
@@ -105,6 +107,13 @@ const main = async () => {
     );
     process.exit(1);
   }
+
+  // Node ignores the OS resolver; see utils/dnsOverride. No-op unless
+
+  // DNS_SERVERS is set.
+
+  applyDnsOverride();
+
 
   await mongoose.connect(uri);
   console.log(

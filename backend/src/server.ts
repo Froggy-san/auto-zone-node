@@ -15,6 +15,12 @@ process.on("uncaughtException", (err) => {
 });
 
 import app from "./app";
+import { applyDnsOverride } from "./utils/dnsOverride";
+
+// See utils/dnsOverride: Node ignores the OS resolver, and on Windows a
+// router that advertises DNS only over IPv6 link-local leaves it asking
+// 127.0.0.1, where nothing is listening. Unset DNS_SERVERS = no-op.
+applyDnsOverride();
 
 // 1) Get the mongoDB driver link
 const DB = process.env.DATABASE!.replace(

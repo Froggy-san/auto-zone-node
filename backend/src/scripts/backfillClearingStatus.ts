@@ -40,6 +40,8 @@ import mongoose from "mongoose";
 
 dotenv.config({ path: "./.env" });
 
+import { applyDnsOverride } from "../utils/dnsOverride";
+
 import {
   FinancialTransaction,
   deriveClearingStatus,
@@ -53,6 +55,10 @@ const run = async () => {
     "<PASSWORD>",
     process.env.DATABASE_PASSWORD!,
   );
+  // Node ignores the OS resolver; see utils/dnsOverride. No-op unless
+  // DNS_SERVERS is set.
+  applyDnsOverride();
+
   await mongoose.connect(DB);
   console.log(
     `✅ Connected${isDryRun ? " (dry run — nothing will be written)" : ""}` +
