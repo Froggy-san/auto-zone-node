@@ -553,7 +553,7 @@ Every money endpoint takes payment lines. Per line:
 | field | rule |
 |---|---|
 | `amount` | required, `> 0`. The figure that **settles the document** — never net of fees |
-| `paymentMethod` | required. A tender from the enum |
+| `paymentMethod` | required. On `invoices/:id/pay` the allowed set is the five cash tenders **plus `supplier_credit`** — `write_off` is **not** accepted there, it has its own endpoint (`invoices/:invoiceId/write-off`) |
 | `account` | **required** for a cash-moving tender; **refused** on `supplier_credit` / `write_off` |
 | `externalReference` | **required for `cheque`**. Optional for `bank_transfer`. The cheque number / bank reference |
 | `processorTransactionId` | **only** on `card` / `wallet`. Unique — it is the idempotency key. Send `undefined`, never `""` or `null` |
@@ -719,7 +719,8 @@ Buying stock and paying for it:
 ```
 1  POST  /suppliers                                      → supplierId
 2  POST  /financialAccounts                              → accountId   (once, ever)
-3  POST  /supplierInvoices          { supplier, items[], shippingAndFees, status: "draft" }
+3  POST  /supplierInvoices          { supplierId, items[], shippingAndFees, status }
+        NOTE the field is `supplierId`, not `supplier`
 4  PATCH /supplierInvoices/:id      { status: "approved" }        now goods may be received
 5  PATCH /supplierInvoices/:invoiceId/items/:itemId   { receivedQuantity: 10 }
         → stock goes up, WAC recomputed, a StockLog row is written
