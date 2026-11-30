@@ -22,6 +22,23 @@ export const supplierReturnItemSchema = z.object({
     .min(0, "Unit refund amount cannot be negative"),
   lineRestockingFee: z.coerce.number().min(0).default(0),
   reason: z.enum(SUPPLIER_RETURN_REASONS).default("defective"),
+  /**
+   * Only `.optional()`, never required here: whether it is needed depends on
+   * `billedUnitCostAtReturn`, which the SERVER snapshots off the invoice line
+   * and the payload does not carry. Zod checks what the payload can answer
+   * alone - that the string is not blank - and the controller and the model
+   * decide whether it was called for. Same division as
+   * `assertQuantityFitsUnit` and the account/tender pairing.
+   *
+   * `.trim().min(1)` rather than plain `.optional()` so a whitespace-only
+   * value cannot satisfy the requirement.
+   */
+  overRefundReason: z
+    .string()
+    .trim()
+    .min(1, "Give a real reason, or leave the field out entirely.")
+    .max(500)
+    .optional(),
 });
 
 /**

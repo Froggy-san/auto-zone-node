@@ -173,6 +173,35 @@ export interface ISupplierReturnItem {
    * the rate at receipt is what these particular units carried.
    */
   inboundFreightPerUnitAtReturn?: number;
+  /**
+   * WHY THE SUPPLIER IS GIVING BACK MORE THAN THEY CHARGED.
+   *
+   * Required exactly when `unitRefundAmount` exceeds `billedUnitCostAtReturn`,
+   * and refused otherwise. It is the acknowledgement half of a SOFT cap: an
+   * over-refund is a real thing - a price rise honoured on a replacement, a
+   * goodwill credit, a supplier refunding tax or freight they did not have to
+   * - so a hard `max` would make the system refuse something that happened.
+   * But it is indistinguishable from a slipped decimal point by the numbers
+   * alone, and nothing downstream can tell them apart:
+   *
+   *   - `refundShortfall` goes negative, which the model reads as "the
+   *     supplier over-refunded" - a real signal, produced by a typo;
+   *   - `realReturnCost` drops and can go below zero, so the return reports
+   *     a GAIN;
+   *   - `pendingSupplierRefunds` books a receivable the supplier will never
+   *     pay, and the only route out is `writeOffSupplierReturnBalance`, which
+   *     books a loss for an obligation that never existed.
+   *
+   * So the server asks instead of guessing, the same division as
+   * `adjustSupplierItemCost` requiring `origin`. Stored rather than merely
+   * checked, because the answer is what someone reconciling the supplier's
+   * statement needs: the figure disagrees with the invoice on purpose, and
+   * this says on whose authority.
+   *
+   * Per LINE, not per return: one shipment can carry a line refunded normally
+   * and a line refunded above cost, for different reasons.
+   */
+  overRefundReason?: string;
 }
 
 export interface ISupplierReturn extends Document {
@@ -296,6 +325,36 @@ export interface ISupplierReturn extends Document {
   updatedAt: Date;
 }
 
+/**
+ * Tolerance on the over-refund comparison. Both sides are money rounded to
+ * 2dp (`billedUnitCostAtReturn` is stored at 4), so a cent of float drift
+ * must not read as the supplier being generous.
+ */
+export const OVER_REFUND_EPSILON = 0.01;
+
+/**
+ * IS THIS LINE REFUNDING MORE THAN THE SUPPLIER CHARGED FOR THE GOODS?
+ *
+ * Measured against `billedUnitCostAtReturn` - the goods charge - and NOT
+ * against landed cost. A supplier refunds goods, never the freight you paid
+ * to have them delivered; that gap is `unrecoveredInboundFreight` and is
+ * already accounted as a loss. Including freight in the ceiling would let a
+ * refund quietly exceed the invoice by the freight rate.
+ *
+ * Returns false when there is no basis to compare against - a line snapshotted
+ * before the field existed, or an invoice line with no cost - because the
+ * honest answer there is "unknown", and refusing on an unknown would block
+ * legitimate returns on historical data.
+ */
+export const isOverRefund = (item: {
+  unitRefundAmount?: number;
+  billedUnitCostAtReturn?: number;
+}): boolean => {
+  const billed = Number(item.billedUnitCostAtReturn) || 0;
+  if (billed <= 0) return false;
+  return (Number(item.unitRefundAmount) || 0) - billed > OVER_REFUND_EPSILON;
+};
+
 const supplierReturnItemSchema = new Schema<ISupplierReturnItem>({
   invoiceItemId: {
     type: Schema.Types.ObjectId,
@@ -336,6 +395,9 @@ const supplierReturnItemSchema = new Schema<ISupplierReturnItem>({
     enum: SUPPLIER_RETURN_REASONS,
     default: "defective",
   },
+  // See ISupplierReturnItem.overRefundReason. Conditionally required by the
+  // parent's pre("validate") hook, which is where both figures are visible.
+  overRefundReason: { type: String, trim: true },
 });
 
 const supplierReturnSchema = new Schema<ISupplierReturn>(
@@ -634,6 +696,31 @@ supplierReturnSchema.virtual("remainingCredit").get(function (
 
 // CHANGED to 'validate' so it runs before Mongoose checks for required fields
 supplierReturnSchema.pre("validate", async function () {
+  /**
+   * THE SOFT CAP ON `unitRefundAmount`. Enforced here as well as in the
+   * controller for the same reason the tender/account pairing is: a script, a
+   * backfill or a future import writing a return directly would sail straight
+   * past the controller, and this is the field that silently corrupts a
+   * supplier balance. The model is the floor, the controller is the courtesy -
+   * it refuses earlier and names the product.
+   *
+   * Only the DANGEROUS direction is enforced here. A reason left on a line
+   * that no longer over-refunds is merely stale - misleading, not corrupting -
+   * and the controller clears it rather than refusing, because the admin
+   * lowering the figure IS the removal. Having the model refuse it too would
+   * make a direct write fail on something cosmetic, and would put the two
+   * layers in disagreement about the same field.
+   */
+  (this.items || []).forEach((item, i) => {
+    if (!isOverRefund(item)) return;
+    if ((item.overRefundReason || "").trim()) return;
+    this.invalidate(
+      `items.${i}.overRefundReason`,
+      `This line refunds ${item.unitRefundAmount} per unit against a billed cost of ${item.billedUnitCostAtReturn}. That is allowed, but say why (overRefundReason) - a refund above what the supplier charged is a receivable on their balance, and it cannot be told from a mistyped amount by the numbers alone.`,
+      item.unitRefundAmount,
+    );
+  });
+
   if (this.refundMethod === "supplier_credit") {
     // 1. Ensure creditApplied has a starting value
     if (this.creditApplied == null) {

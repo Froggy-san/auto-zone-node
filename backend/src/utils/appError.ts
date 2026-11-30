@@ -4,6 +4,10 @@ export enum HttpCode {
   UNAUTHORIZED = 401,
   NOT_FOUND = 404,
   FORBIDDEN = 403,
+  // The route exists but does not accept this verb - a document kind that
+  // deliberately has no DELETE, for instance. Distinct from 403: nobody is
+  // allowed to do this, whoever they are.
+  METHOD_NOT_ALLOWED = 405,
   // Lost a race: the document changed between being read and being written.
   CONFLICT = 409,
   INTERNAL_SERVER_ERROR = 500,

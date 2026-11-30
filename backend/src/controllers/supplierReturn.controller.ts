@@ -1,6 +1,8 @@
 import { NextFunction, Request, Response } from "express";
 import mongoose from "mongoose";
-import { SupplierReturn } from "../models/supplierReturn.model";
+import { SupplierReturn,
+  isOverRefund,
+} from "../models/supplierReturn.model";
 import { Product } from "../models/product.model";
 import { runTransactionWithRetry } from "../utils/transactionRetry";
 import { AppError } from "../utils/appError";
@@ -105,6 +107,66 @@ const snapshotInvoiceCosts = (invoiceItem: IInvoiceItem) => {
     inboundFreightPerUnitAtReturn:
       received > 0 ? formatNumberToFixed(absorbed / received, 4) : 0,
   };
+};
+
+/**
+ * THE SOFT CAP, with the message the model cannot give.
+ *
+ * `isOverRefund` is the single comparison, shared with the model hook so the
+ * rule cannot be half-remembered in one of the two places. This version
+ * refuses before any limit is tallied or any stock is touched, and it names
+ * the product and both figures - the model only knows the line index.
+ *
+ * Called AFTER `snapshotInvoiceCosts`, which is what puts
+ * `billedUnitCostAtReturn` on the line in the first place.
+ */
+const assertRefundWithinBilled = (
+  item: {
+    unitRefundAmount?: number;
+    billedUnitCostAtReturn?: number;
+    overRefundReason?: string;
+  },
+  product: { name?: string },
+  /** Did THIS request supply the reason, or was it carried over from storage? */
+  sentNow: boolean,
+) => {
+  const given = (item.overRefundReason || "").trim();
+
+  if (isOverRefund(item)) {
+    if (given) return;
+    const billed = formatNumberToFixed(
+      Number(item.billedUnitCostAtReturn) || 0,
+      2,
+    );
+    const asked = formatNumberToFixed(Number(item.unitRefundAmount) || 0, 2);
+    throw new AppError(
+      `'${product.name ?? "This product"}' was billed at ${billed} per unit, but this line claims a refund of ${asked}. That is allowed - a price rise honoured on a replacement, or a goodwill credit - but it puts ${formatNumberToFixed(asked - billed, 2)} per unit onto the supplier's balance as money they owe us, and it looks exactly like a mistyped amount. Send 'overRefundReason' on this line to confirm it, or correct the figure.`,
+      400,
+    );
+  }
+
+  // Not an over-refund, but a reason is attached. Which of two different
+  // things that is depends on where the reason CAME FROM - the same division
+  // `resolveAdjustmentLines` draws between a cost sent now and one carried
+  // forward:
+  //
+  //   sent in THIS request        -> a claim about a line that contradicts it.
+  //                                  Refuse; the admin has confused something.
+  //   carried over from storage   -> the admin has just lowered the refund to
+  //                                  the billed cost, and lowering it IS the
+  //                                  removal. Clear it silently.
+  //
+  // Without that split there is no way to clear a stale reason at all: the
+  // merge keeps unsent fields, and the validator rejects an empty string.
+  if (given) {
+    if (sentNow) {
+      throw new AppError(
+        `'${product.name ?? "This product"}' is not refunding more than the supplier billed, so 'overRefundReason' has nothing to explain. Remove it.`,
+        400,
+      );
+    }
+    delete item.overRefundReason;
+  }
 };
 
 export const getAllSupplierReturns = getAll(
@@ -380,6 +442,11 @@ export const createSupplierReturn = catchAsync(
           );
         }
 
+        // The snapshot above put `billedUnitCostAtReturn` on the line, so the
+        // over-refund comparison is possible from here. On create every field
+        // came from this request, so `sentNow` is unconditionally true.
+        assertRefundWithinBilled(itemCopy, dbProduct, true);
+
         // Calculate Line Totals. The per-line fee is deducted HERE and only
         // here, so subTotalRefund is already net of it.
         const unitRefund = Number(itemCopy.unitRefundAmount) || 0;
@@ -509,8 +576,19 @@ export const updateSupplierReturn = catchAsync(
       // kept lines consume invoice and shelf quantity too, and the
       // "other drafts" query deliberately excludes this draft, so validating
       // only the payload would under-count what is already reserved here.
+      // Which lines had `overRefundReason` supplied by THIS request, as
+      // opposed to kept by the merge below. A new line (no stored counterpart)
+      // is sent-now by definition and is handled by the `true` branch.
+      const reasonSentFor = new Set<string>();
+
       const mergedItems = supplierReturn.items.map((existing) => {
         const incoming = incomingByLineId.get(String(existing._id));
+        if (
+          incoming &&
+          Object.prototype.hasOwnProperty.call(incoming, "overRefundReason")
+        ) {
+          reasonSentFor.add(String(existing._id));
+        }
         // ISupplierReturnItem is not typed as a subdocument, so toObject() is
         // not on the type even though it is there at runtime. This also keeps
         // working if the items ever arrive from .lean().
@@ -747,6 +825,15 @@ export const updateSupplierReturn = catchAsync(
             400,
           );
         }
+
+        // See assertRefundWithinBilled. `reasonSentFor` is what tells a
+        // reason the admin just typed from one the merge carried over, which
+        // decides between refusing and clearing it.
+        assertRefundWithinBilled(
+          itemCopy,
+          dbProduct,
+          reasonSentFor.has(String((itemCopy as any)._id ?? "")),
+        );
 
         // The per-line fee is deducted HERE and only here, so subTotalRefund
         // is already net of it.
@@ -1208,60 +1295,49 @@ export const updateReturnStatus = catchAsync(
   },
 );
 
+/**
+ * THERE IS NO DELETE. A return is a NUMBERED document, and the number is the
+ * reason.
+ *
+ * `returnNumber` is issued from a per-year counter in a pre("validate") hook,
+ * so a draft holds RET-2026-0007 from the moment it is created. Deleting it
+ * left a hole in a sequence raised against a supplier with nothing to explain
+ * it - which is precisely what an audit asks about, and precisely why
+ * `reopenShortClosedItem` VOIDS a credit note instead of deleting it, and why
+ * `StockAdjustment` has no delete either. Three documents, one rule; this was
+ * the only one breaking it.
+ *
+ * WHY NOT NUMBER THE RETURN LATER INSTEAD? Assigning `returnNumber` on the
+ * way out of draft would also close the gap, and it is the wrong trade:
+ *
+ *   - `returnNumber` is `required: true, unique: true`. Making it conditional
+ *     means a sparse unique index, which is the `processorTransactionId` trap
+ *     again - sparse skips a MISSING path and knows nothing about `""`, so one
+ *     blank string makes the second unnumbered draft collide on a duplicate
+ *     that does not exist.
+ *   - a draft with no number cannot be referred to, searched for or talked
+ *     about, and a garage talks in document numbers.
+ *   - it buys nothing once deletion is gone: the sequence is already complete.
+ *
+ * AND A KILLED DRAFT IS NOT NOISE. "5 units of X were going back to supplier
+ * Y, and then were not" is exactly what someone reconciling a supplier
+ * statement wants to find, the same argument the stock-adjustment lifecycle
+ * makes for keeping a rejected count. Cancelling a draft is cheap and
+ * complete: no stock has left the shelf yet (that happens on shipment), so
+ * `updateReturnStatus` to `canceled` moves nothing, releases the advisory
+ * draft hold with the status change, and leaves the number attached to a row
+ * that says what happened and who stopped it.
+ *
+ * The route is gone with it; the handler stays as the explanation.
+ */
 export const deleteSupplierReturn = catchAsync(
   async (req: Request, res: Response, next: NextFunction) => {
-    const { id } = req.params;
-
-    await runTransactionWithRetry(async (session) => {
-      const supplierReturn = await SupplierReturn.findById(id).session(session);
-
-      if (!supplierReturn) {
-        throw new AppError("Supplier return not found", 404);
-      }
-
-      // BUSINESS LOGIC: Only drafts can be deleted
-      if (supplierReturn.returnStatus !== "draft") {
-        throw new AppError(
-          `Cannot delete a return with status '${supplierReturn.returnStatus}'. You must cancel it instead to reverse the inventory changes.`,
-          400,
-        );
-      }
-
-      // Belt and braces: a draft should never carry settlement, but if one
-      // somehow does, deleting it would strand its ledger rows pointing at a
-      // document that no longer exists.
-      if (
-        (supplierReturn.refundAmountReceived || 0) > 0 ||
-        (supplierReturn.creditApplied || 0) > 0
-      ) {
-        throw new AppError(
-          `Return ${supplierReturn.returnNumber} has money recorded against it and cannot be deleted. Reverse the transaction first (POST /financialTransactions/:transactionId/reverse).`,
-          400,
-        );
-      }
-
-      // Delete CONDITIONALLY on the status, not on what was read a moment ago:
-      // the read and the delete are two round trips, and a return shipped in
-      // between would otherwise be deleted with its stock already off the shelf
-      // and no way to bring it back.
-      const deleted = await SupplierReturn.findOneAndDelete({
-        _id: supplierReturn._id,
-        returnStatus: "draft",
-        session,
-      });
-
-      if (!deleted) {
-        throw new AppError(
-          "This return stopped being a draft while it was being deleted. Reload it and cancel it instead.",
-          409,
-        );
-      }
-    });
-
-    return res.status(200).json({
-      message: "Supplier return deleted successfully",
-      data: null,
-    });
+    return next(
+      new AppError(
+        "Supplier returns are not deleted. Cancel it instead (PATCH /supplierReturns/:id/status with returnStatus 'canceled'), which keeps its number and records that it was called off. A draft has not moved any stock, so cancelling it costs nothing.",
+        405,
+      ),
+    );
   },
 );
 

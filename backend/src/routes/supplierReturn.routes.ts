@@ -9,7 +9,6 @@ import {
 } from "../validators/supplierReturn.validation";
 import {
   createSupplierReturn,
-  deleteSupplierReturn,
   getAllSupplierReturns,
   getSupplierReturnById,
   updateReturnStatus,
@@ -31,10 +30,13 @@ router.patch(
   updateReturnStatus,
 );
 
+// No DELETE: a return carries a number from the moment it is drafted, and a
+// gap in a numbered sequence raised against a supplier is what an audit asks
+// about. Cancel it instead - see deleteSupplierReturn for the full reasoning
+// and for why numbering it later is the worse fix.
 router
   .route("/:id")
   .get(validate(paramIdSchema), getSupplierReturnById)
-  .delete(validate(paramIdSchema), deleteSupplierReturn)
   .patch(validate(updateSupplierReturnDraftSchema), updateSupplierReturn);
 
 router
