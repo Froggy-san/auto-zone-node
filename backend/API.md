@@ -524,6 +524,19 @@ POST /financialAccounts
 `kind` and `clearingSource` are **required with no default** — the server will
 not guess where money rests or who will confirm it arrived.
 
+Or run the seed script, which does the same three POSTs idempotently:
+
+```bash
+# from backend/ — edit the ACCOUNTS list at the top of the file first
+npx ts-node --transpile-only src/scripts/seedFinancialAccounts.ts --dry-run
+npx ts-node --transpile-only src/scripts/seedFinancialAccounts.ts
+```
+
+It matches on `name` and **skips** an account that already exists rather than
+editing it: an account in use has ledger rows pointing at it, and changing its
+`kind` or `clearingSource` underneath them changes how every one of those rows
+reconciles.
+
 > Seed providers as **`manual`**, not `webhook`. Nothing can move a `webhook`
 > account's rows off `pending` yet, so its takings would be invisible to every
 > cash report.
